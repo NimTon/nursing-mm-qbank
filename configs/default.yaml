@@ -20,23 +20,24 @@ preprocess:
     rect_area_expand_ratio: 0.2
 lecture_scan:
   vlm:
-    max_workers: 4
+    max_workers: 2
     use_preprocess: true
     temperature: 0.1
     timeout_seconds: 300.0
   assemble:
     temperature: 0.2
     timeout_seconds: 300.0
-    max_chars_per_batch: 8000
+    supplement_pages: 1
+    max_workers: 2
   lecture:
-    max_workers: 4
+    max_workers: 2
 refine:
-  max_workers: 8
+  max_workers: 2
   temperature: 0.2
-  web_search: true
+  web_search: false
   timeout_seconds: 300.0
 lecture_content:
-  max_workers: 4
+  max_workers: 2
   temperature: 0.4
-  web_search: true
+  web_search: false
   timeout_seconds: 300.0
