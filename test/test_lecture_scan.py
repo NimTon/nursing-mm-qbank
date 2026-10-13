@@ -28,14 +28,14 @@ def test_filter_noise_lines() -> None:
     assert out == ["1. 正常题干", "A. 选项"]
 
 
-def test_sort_scan_pages_by_page_number() -> None:
+def test_sort_scan_pages_by_file_order() -> None:
     rows = [
-        {"页码": "155", "file_order": 2, "scan_file": "a.json"},
-        {"页码": "153", "file_order": 1, "scan_file": "b.json"},
+        {"页码": "155", "file_order": 1, "scan_file": "a.json"},
+        {"页码": "11", "file_order": 2, "scan_file": "b.json"},
         {"页码": "", "file_order": 3, "scan_file": "c.json"},
     ]
     sorted_rows = sort_scan_pages(rows)
-    assert [r["页码"] for r in sorted_rows] == ["153", "155", ""]
+    assert [r["file_order"] for r in sorted_rows] == [1, 2, 3]
 
 
 def test_build_concatenated_raw_text(tmp_path) -> None:

@@ -12,7 +12,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from mm_qbank.config import load_config, llm_text_settings, project_root, resolve_llm_model, resolve_vlm_model, vlm_settings
+from mm_qbank.config import (
+    load_config,
+    llm_text_settings,
+    project_root,
+    resolve_llm_model,
+    resolve_vlm_model,
+    vlm_settings,
+)
 from mm_qbank.io.xlsx_out import write_refined_rows_to_xlsx
 from mm_qbank.llm.client import OpenAICompatClient
 from mm_qbank.llm.jsonutil import parse_json_object
@@ -20,6 +27,7 @@ from mm_qbank.llm.retry import call_with_retries_timeout
 from mm_qbank.pipeline.lecture_content_run import run_lecture_content_on_refined_rows
 from mm_qbank.pipeline.refine_run import run_refine_on_rows
 from mm_qbank.pipeline.scan_common import cap_workers, content_type, wait_unpaused
+from mm_qbank.pipeline.vlm_merge import aggregate_bucket_key
 from mm_qbank.pipeline.scan_pages import list_input_images, page_id_for
 from mm_qbank.preprocess.image import preprocess_image
 from mm_qbank.prompts_loader import lecture_scan_assemble_prompts, lecture_scan_vlm_prompts
@@ -149,15 +157,15 @@ def lecture_scan_handout_docx_path(out_dir: Path, chapter_title: str) -> Path:
 
 
 def sort_scan_pages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    indexed: list[tuple[tuple[int, int], dict[str, Any]]] = []
-    for i, row in enumerate(rows, start=1):
-        fo = int(row.get("file_order") or i)
-        page_no = str(row.get("页码") or row.get("page_number") or "").strip()
-        key = parse_page_number_for_sort(page_no, file_order=fo)
-        ch = str(row.get("章节标题") or "").strip()
-        indexed.append((key, {**row, "页码": page_no, "file_order": fo, "章节标题": ch}))
-    indexed.sort(key=lambda x: x[0])
-    return [r for _, r in indexed]
+    """按文件顺序（file_order，即输入图片顺序）排序。
+
+    不再按 VLM 识别的页码排序：页码偶发识别错误（如 111→11、漏读）会把
+    整批页面排到错误位置，导致拆题结果乱序。输入图片本身顺序可靠。
+    """
+    return sorted(
+        ({**row, "file_order": int(row.get("file_order") or i)} for i, row in enumerate(rows, start=1)),
+        key=lambda r: r["file_order"],
+    )
 
 
 def build_concatenated_raw_text(pages: list[dict[str, Any]], *, work: Path) -> str:
@@ -186,6 +194,58 @@ def build_concatenated_raw_text(pages: list[dict[str, Any]], *, work: Path) -> s
 
 def _scan_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
     return dict(cfg.get("lecture_scan") or {})
+
+
+# ``=== 页码 xxx ===`` 分隔行
+_PAGE_MARKER_RE = re.compile(r"^===\s*页码\s+(\S+)\s*===")
+
+
+def split_raw_text_by_page(raw_text: str) -> list[tuple[str, str]]:
+    """拼接原文 → [(页码, 该页文本)]；页码为空时用 ``页N`` 占位。"""
+    pages: list[tuple[str, str]] = []
+    cur_no = ""
+    cur_lines: list[str] = []
+    for line in raw_text.split("\n"):
+        m = _PAGE_MARKER_RE.match(line.strip())
+        if m:
+            if cur_lines:
+                pages.append((cur_no or f"页{len(pages) + 1}", "\n".join(cur_lines)))
+            cur_no = m.group(1)
+            cur_lines = []
+        else:
+            cur_lines.append(line)
+    if cur_lines:
+        pages.append((cur_no or f"页{len(pages) + 1}", "\n".join(cur_lines)))
+    return pages
+
+
+def build_window_batches(
+    pages: list[tuple[str, str]], *, supplement_pages: int
+) -> list[tuple[int, list[tuple[str, str]]]]:
+    """滑窗切分：窗口 i = [页 i, 页 i+supplement]，输出归属主页 i。
+
+    每个页都会作为一次「主页」（相邻窗口重叠 supplement 页），跨页截断的题
+    由「题目开始的页」所在窗口负责识别，不重不漏。
+    """
+    n = len(pages)
+    if n == 0:
+        return []
+    if supplement_pages < 1:
+        raise ValueError("supplement_pages 必须 ≥ 1")
+    windows: list[tuple[int, list[tuple[str, str]]]] = []
+    for i in range(n):
+        win = pages[i : min(n, i + 1 + supplement_pages)]
+        windows.append((i, win))
+    return windows
+
+
+def build_window_raw_text(win: list[tuple[str, str]]) -> str:
+    """窗口内各页文本 → 带 ``=== 页码 ===`` 分隔的拼接文本。"""
+    parts: list[str] = []
+    for no, body in win:
+        parts.append(_PAGE_MARKER.format(page=no))
+        parts.append(body)
+    return "\n".join(parts)
 
 
 def _resolve_scan_vlm_workers(cfg: dict[str, Any], n_tasks: int) -> int:
@@ -383,40 +443,8 @@ def run_lecture_scan_vlm(
     }
 
 
-def run_lecture_scan_assemble(
-    *,
-    raw_text: str,
-    out_dir: Path,
-    config_path: Path | None = None,
-    model: str | None = None,
-) -> list[dict[str, Any]]:
-    """阶段 3：LLM 将拼接原文重组为完整题目列表。"""
-    cfg = load_config(config_path)
-    tl = llm_text_settings()
-    if not tl.get("api_key"):
-        raise ValueError("未配置 LLM_API_KEY")
-    lsc = _scan_cfg(cfg)
-    acfg = dict(lsc.get("assemble") or {})
-    text_model = resolve_llm_model(cfg, override=model)
-    temp = float(acfg.get("temperature", 0.2))
-    timeout = float(acfg.get("timeout_seconds", 300.0))
-    p_sys, p_user_tpl = lecture_scan_assemble_prompts()
-    p_user = p_user_tpl.replace("__RAW_TEXT__", raw_text[:120000])
-    cl = OpenAICompatClient(api_key=str(tl.get("api_key")), base_url=tl.get("base_url") or None)
-    raw = call_with_retries_timeout(
-        lambda t: cl.chat_text_json(
-            model=text_model,
-            messages=[
-                {"role": "system", "content": p_sys},
-                {"role": "user", "content": p_user},
-            ],
-            temperature=temp,
-            timeout=float(t),
-        ),
-        tries=3,
-        base_timeout_s=float(timeout),
-        base_sleep_s=1.0,
-    )
+def _parse_assemble_items(raw: str) -> list[dict[str, Any]]:
+    """解析单窗口 LLM 拆题返回 → 规范化 items 列表。"""
     s = _strip_wrapping_artifacts(raw)
     data = parse_json_object(s)
     items_raw = data.get("items") if isinstance(data, dict) else None
@@ -427,11 +455,128 @@ def run_lecture_scan_assemble(
         if not isinstance(x, dict):
             continue
         th = str(x.get("题号") or "").strip()
-        qt = str(x.get("题目类型") or "").strip() or "未知"
+        qt = str(x.get("题目类型") or x.get("题型") or "").strip() or "未知"
         q = str(x.get("问题") or x.get("stem") or "").replace("\r\n", "\n").strip()
         if not q:
             continue
         items.append({"题号": th, "题目类型": qt, "问题": q})
+    return items
+
+
+def _window_assemble_user_prompt(
+    p_user_tpl: str, win: list[tuple[str, str]]
+) -> str:
+    """窗口 → 用户提示词：主页 + 补充页说明 + 拼接文本。"""
+    main_no = win[0][0]
+    supp_nos = [no for no, _ in win[1:]]
+    supp_desc = "、".join(supp_nos) if supp_nos else "（本窗口无补充页）"
+    header = (
+        f"**本次窗口**：主页=第 {main_no} 页；补充页={supp_desc}。"
+        "只输出从主页开始的完整题目；补充页仅用于补全主页末尾被截断的题目。\n\n"
+    )
+    return header + p_user_tpl.replace("__RAW_TEXT__", build_window_raw_text(win)[:120000])
+
+
+def dedup_assemble_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """跨窗口安全网：按 题号+题目类型 去重，重复时保留 问题 更长（更完整）的一条。"""
+    best: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for it in items:
+        key = aggregate_bucket_key(str(it.get("题号") or ""), str(it.get("题目类型") or ""))
+        if key not in best:
+            best[key] = it
+            order.append(key)
+        elif len(str(it.get("问题") or "")) > len(str(best[key].get("问题") or "")):
+            best[key] = it
+    return [best[k] for k in order]
+
+
+def run_lecture_scan_assemble(
+    *,
+    raw_text: str,
+    out_dir: Path,
+    config_path: Path | None = None,
+    model: str | None = None,
+    cancel_event: threading.Event | None = None,
+    paused: Callable[[], bool] | None = None,
+    on_window_done: Callable[[int, int], None] | None = None,
+) -> list[dict[str, Any]]:
+    """阶段 3：LLM 滑窗拆题——每窗口输入「主页+补充页」，输出主页开始的完整题目。"""
+    cfg = load_config(config_path)
+    tl = llm_text_settings()
+    if not tl.get("api_key"):
+        raise ValueError("未配置 LLM_API_KEY")
+    lsc = _scan_cfg(cfg)
+    acfg = dict(lsc.get("assemble") or {})
+    text_model = resolve_llm_model(cfg, override=model)
+    temp = float(acfg.get("temperature", 0.2))
+    timeout = float(acfg.get("timeout_seconds", 300.0))
+    supplement_pages = max(1, int(acfg.get("supplement_pages", 1) or 1))
+    p_sys, p_user_tpl = lecture_scan_assemble_prompts()
+    pages = split_raw_text_by_page(raw_text)
+    if not pages:
+        raise ValueError("拼接原文为空，无法拆题")
+    windows = build_window_batches(pages, supplement_pages=supplement_pages)
+    n_win = len(windows)
+    max_workers = cap_workers(n_win, acfg.get("max_workers", 4))
+    _log.info(
+        "scan 阶段2 LLM 拆题：滑窗模式，共 %s 页 → %s 个窗口（主页+%s 补充页），并行 max_workers=%s",
+        len(pages),
+        n_win,
+        supplement_pages,
+        max_workers,
+    )
+    cl = OpenAICompatClient(api_key=str(tl.get("api_key")), base_url=tl.get("base_url") or None)
+
+    results: dict[int, list[dict[str, Any]]] = {}
+    errors: dict[int, str] = {}
+
+    def _run_window(idx: int, win: list[tuple[str, str]]) -> None:
+        if wait_unpaused(pause=paused, cancel=cancel_event):
+            return
+        p_user = _window_assemble_user_prompt(p_user_tpl, win)
+        try:
+            raw = call_with_retries_timeout(
+                lambda t: cl.chat_text_json(
+                    model=text_model,
+                    messages=[
+                        {"role": "system", "content": p_sys},
+                        {"role": "user", "content": p_user},
+                    ],
+                    temperature=temp,
+                    timeout=float(t),
+                ),
+                tries=3,
+                base_timeout_s=float(timeout),
+                base_sleep_s=1.0,
+            )
+            results[idx] = _parse_assemble_items(raw)
+            _log.info("assemble 窗口 %s/%s（主页 %s）：%s 题", idx + 1, n_win, win[0][0], len(results[idx]))
+        except Exception as exc:  # noqa: BLE001
+            errors[idx] = str(exc)
+        if on_window_done:
+            on_window_done(idx + 1, n_win)
+
+    if max_workers <= 1:
+        for idx, win in windows:
+            _run_window(idx, win)
+            if cancel_event is not None and cancel_event.is_set():
+                break
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            futs = [ex.submit(_run_window, idx, win) for idx, win in windows]
+            for fut in as_completed(futs):
+                fut.result()
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise ValueError("assemble 拆题已被用户取消")
+
+    if errors:
+        raise ValueError(f"assemble failed windows: {errors}")
+
+    items = dedup_assemble_items(
+        [it for idx in range(n_win) for it in results.get(idx, [])]
+    )
     out_path = (out_dir / "assembled_questions.json").resolve()
     out_path.write_text(json.dumps({"items": items}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     _log.info("lecture-scan assemble: %s 道题 -> %s", len(items), out_path)
@@ -500,12 +645,14 @@ def _run_scan_assemble_core(
     raw_path = (out / "assembled_raw.txt").resolve()
     raw_path.write_text(raw_text, encoding="utf-8")
 
-    _log.info("scan 阶段2 LLM 拆题：单次请求拼接原文（%s 字符）", len(raw_text))
+    _log.info("scan 阶段2 LLM 拆题：滑窗拆题（%s 字符，%s 页）", len(raw_text), raw_text.count(_PAGE_MARKER.format(page="").rstrip()))
     items = run_lecture_scan_assemble(
         raw_text=raw_text,
         out_dir=out,
         config_path=config_path,
         model=assemble_model,
+        cancel_event=cancel_event,
+        paused=paused,
     )
     if on_assemble_done:
         on_assemble_done()
