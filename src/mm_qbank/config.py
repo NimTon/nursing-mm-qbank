@@ -47,6 +47,30 @@ def llm_text_settings() -> dict[str, str | None]:
     }
 
 
+def llm_fallback_settings() -> dict[str, str | None]:
+    """assemble 失败时使用的可选备用纯文本 LLM。"""
+    b = (os.getenv("ASSEMBLE_FALLBACK_BASE_URL") or "").strip()
+    k = (os.getenv("ASSEMBLE_FALLBACK_API_KEY") or "").strip()
+    m = (os.getenv("ASSEMBLE_FALLBACK_MODEL") or "").strip()
+    return {
+        "api_key": k or None,
+        "base_url": b or None,
+        "text_model": m or None,
+    }
+
+
+def vlm_fallback_settings() -> dict[str, str | None]:
+    """逐页识别失败时使用的可选备用多模态 VLM。"""
+    b = (os.getenv("VLM_FALLBACK_BASE_URL") or "").strip()
+    k = (os.getenv("VLM_FALLBACK_API_KEY") or "").strip()
+    m = (os.getenv("VLM_FALLBACK_MODEL") or "").strip()
+    return {
+        "api_key": k or None,
+        "base_url": b or None,
+        "mm_model": m or None,
+    }
+
+
 def _yaml_model(cfg: dict[str, Any], *paths: tuple[str, ...]) -> str:
     for path in paths:
         node: Any = cfg

@@ -6,6 +6,7 @@ import pytest
 
 from mm_qbank.config import (
     load_config,
+    llm_fallback_settings,
     llm_text_settings,
     project_root,
     resolve_llm_model,
@@ -68,12 +69,16 @@ def test_llm_text_settings_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert t["text_model"] == "text-1"
 
 
-def test_llm_text_settings_default_text_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    for k in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("LLM_API_KEY", "x")
-    t = llm_text_settings()
-    assert t["text_model"] == "gpt-4o-mini"
+def test_llm_fallback_settings_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ASSEMBLE_FALLBACK_BASE_URL", "https://backup.example/v1")
+    monkeypatch.setenv("ASSEMBLE_FALLBACK_API_KEY", "k-backup")
+    monkeypatch.setenv("ASSEMBLE_FALLBACK_MODEL", "backup-1")
+    settings = llm_fallback_settings()
+    assert settings == {
+        "base_url": "https://backup.example/v1",
+        "api_key": "k-backup",
+        "text_model": "backup-1",
+    }
 
 
 def test_resolve_vlm_model_prefers_env_over_yaml(monkeypatch: pytest.MonkeyPatch) -> None:

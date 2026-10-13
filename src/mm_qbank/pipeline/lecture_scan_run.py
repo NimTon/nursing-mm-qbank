@@ -13,14 +13,17 @@ from pathlib import Path
 from typing import Any
 
 from mm_qbank.config import (
+    llm_fallback_settings,
     load_config,
     llm_text_settings,
     project_root,
     resolve_llm_model,
     resolve_vlm_model,
+    vlm_fallback_settings,
     vlm_settings,
 )
 from mm_qbank.io.xlsx_out import write_refined_rows_to_xlsx
+from mm_qbank.io.docx_out import write_lecture_handout_docx
 from mm_qbank.llm.client import OpenAICompatClient
 from mm_qbank.llm.jsonutil import parse_json_object
 from mm_qbank.llm.retry import call_with_retries_timeout
@@ -277,6 +280,7 @@ def run_lecture_scan_vlm(
     """阶段 1：每张图 VLM 输出页码 + 逐行原文。"""
     cfg = load_config(config_path)
     vs = vlm_settings()
+    vf = vlm_fallback_settings()
     if not vs.get("api_key"):
         raise ValueError("未配置 VLM_API_KEY")
     lsc = _scan_cfg(cfg)
@@ -301,6 +305,14 @@ def run_lecture_scan_vlm(
     p_sys, p_user = lecture_scan_vlm_prompts()
     api_key = str(vs.get("api_key"))
     base_url = vs.get("base_url") or None
+    fallback_vlm: OpenAICompatClient | None = None
+    fallback_vlm_model = vf.get("mm_model")
+    if vf.get("api_key") and fallback_vlm_model:
+        fallback_vlm = OpenAICompatClient(
+            api_key=str(vf["api_key"]),
+            base_url=vf.get("base_url") or None,
+        )
+        _log.info("lecture-scan 已配置备用 VLM：%s", fallback_vlm_model)
     n_img = len(images)
     max_workers = _resolve_scan_vlm_workers(cfg, n_img)
     _log.info(
@@ -357,22 +369,48 @@ def run_lecture_scan_vlm(
             if cancel_event is not None and cancel_event.is_set():
                 return (i, None, True)
             cl = OpenAICompatClient(api_key=api_key, base_url=base_url)
-            raw = call_with_retries_timeout(
-                lambda t: cl.chat_vision(
-                    model=m_model,
-                    system=p_sys,
-                    user_text=p_user,
-                    image_bytes=body,
-                    content_type=ctyp,
-                    temperature=temp,
-                    timeout=float(t),
-                    response_format_json=True,
-                ),
-                tries=3,
-                base_timeout_s=float(timeout),
-                base_sleep_s=1.0,
-            )
-            page_no, chapter, lines, extra = _parse_scan_vlm_response(raw)
+
+            def _call_vlm(client: OpenAICompatClient, selected_model: str) -> tuple[str, str, str, list[str], dict[str, Any] | None]:
+                raw_response = call_with_retries_timeout(
+                    lambda t: client.chat_vision(
+                        model=selected_model,
+                        system=p_sys,
+                        user_text=p_user,
+                        image_bytes=body,
+                        content_type=ctyp,
+                        temperature=temp,
+                        timeout=float(t),
+                        response_format_json=True,
+                    ),
+                    tries=3,
+                    base_timeout_s=float(timeout),
+                    base_sleep_s=1.0,
+                )
+                parsed_page, parsed_chapter, parsed_lines, parsed_extra = _parse_scan_vlm_response(raw_response)
+                if parsed_extra is not None:
+                    raise ValueError(f"VLM JSON 解析失败: {parsed_extra.get('raw_preview', '')[:500]}")
+                return raw_response, parsed_page, parsed_chapter, parsed_lines, parsed_extra
+
+            try:
+                _, page_no, chapter, lines, extra = _call_vlm(cl, m_model)
+                recognition = "lecture_scan_vlm"
+            except Exception as primary_exc:  # noqa: BLE001
+                if fallback_vlm is None or not fallback_vlm_model:
+                    raise
+                _log.warning(
+                    "VLM 页面 %s 主模型失败，切换备用模型 %s：%s",
+                    page_id,
+                    fallback_vlm_model,
+                    primary_exc,
+                )
+                try:
+                    _, page_no, chapter, lines, extra = _call_vlm(fallback_vlm, str(fallback_vlm_model))
+                    recognition = "lecture_scan_vlm_fallback"
+                    _log.info("VLM 页面 %s 备用模型成功", page_id)
+                except Exception as fallback_exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"主 VLM 失败: {primary_exc}; 备用 VLM 失败: {fallback_exc}"
+                    ) from fallback_exc
             base = out / _SCAN_SUBDIR
             base.mkdir(parents=True, exist_ok=True)
             doc: dict[str, Any] = {
@@ -396,7 +434,7 @@ def run_lecture_scan_vlm(
                 "章节标题": chapter,
                 "file_order": i,
                 "line_count": len(lines),
-                "recognition": "lecture_scan_vlm",
+                "recognition": recognition,
             }
             if extra:
                 row["extra"] = extra
@@ -504,11 +542,20 @@ def run_lecture_scan_assemble(
     """阶段 3：LLM 滑窗拆题——每窗口输入「主页+补充页」，输出主页开始的完整题目。"""
     cfg = load_config(config_path)
     tl = llm_text_settings()
+    fallback = llm_fallback_settings()
     if not tl.get("api_key"):
         raise ValueError("未配置 LLM_API_KEY")
     lsc = _scan_cfg(cfg)
     acfg = dict(lsc.get("assemble") or {})
     text_model = resolve_llm_model(cfg, override=model)
+    fallback_model = fallback.get("text_model")
+    fallback_client: OpenAICompatClient | None = None
+    if fallback.get("api_key") and fallback_model:
+        fallback_client = OpenAICompatClient(
+            api_key=str(fallback["api_key"]),
+            base_url=fallback.get("base_url") or None,
+        )
+        _log.info("assemble 已配置备用纯文本模型：%s", fallback_model)
     temp = float(acfg.get("temperature", 0.2))
     timeout = float(acfg.get("timeout_seconds", 300.0))
     supplement_pages = max(1, int(acfg.get("supplement_pages", 1) or 1))
@@ -552,8 +599,50 @@ def run_lecture_scan_assemble(
             )
             results[idx] = _parse_assemble_items(raw)
             _log.info("assemble 窗口 %s/%s（主页 %s）：%s 题", idx + 1, n_win, win[0][0], len(results[idx]))
-        except Exception as exc:  # noqa: BLE001
-            errors[idx] = str(exc)
+        except Exception as primary_exc:  # noqa: BLE001
+            if fallback_client is not None and fallback_model:
+                try:
+                    _log.warning(
+                        "assemble 窗口 %s/%s 主模型失败，切换备用模型 %s：%s",
+                        idx + 1,
+                        n_win,
+                        fallback_model,
+                        primary_exc,
+                    )
+                    fallback_raw = call_with_retries_timeout(
+                        lambda t: fallback_client.chat_text_json(
+                            model=str(fallback_model),
+                            messages=[
+                                {"role": "system", "content": p_sys},
+                                {"role": "user", "content": p_user},
+                            ],
+                            temperature=temp,
+                            timeout=float(t),
+                        ),
+                        tries=2,
+                        base_timeout_s=float(timeout),
+                        base_sleep_s=1.0,
+                    )
+                    results[idx] = _parse_assemble_items(fallback_raw)
+                    _log.info(
+                        "assemble 窗口 %s/%s（主页 %s）备用模型成功：%s 题",
+                        idx + 1,
+                        n_win,
+                        win[0][0],
+                        len(results[idx]),
+                    )
+                except Exception as fallback_exc:  # noqa: BLE001
+                    errors[idx] = f"主模型: {primary_exc}; 备用模型: {fallback_exc}"
+                    _log.error(
+                        "assemble 窗口 %s/%s（主页 %s）主备模型均失败：%s",
+                        idx + 1,
+                        n_win,
+                        win[0][0],
+                        fallback_exc,
+                    )
+            else:
+                errors[idx] = str(primary_exc)
+                _log.error("assemble 窗口 %s/%s（主页 %s）失败：%s", idx + 1, n_win, win[0][0], primary_exc)
         if on_window_done:
             on_window_done(idx + 1, n_win)
 
@@ -571,14 +660,36 @@ def run_lecture_scan_assemble(
     if cancel_event is not None and cancel_event.is_set():
         raise ValueError("assemble 拆题已被用户取消")
 
-    if errors:
-        raise ValueError(f"assemble failed windows: {errors}")
-
     items = dedup_assemble_items(
         [it for idx in range(n_win) for it in results.get(idx, [])]
     )
     out_path = (out_dir / "assembled_questions.json").resolve()
     out_path.write_text(json.dumps({"items": items}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if errors:
+        errors_path = (out_dir / "assemble_errors.json").resolve()
+        errors_path.write_text(
+            json.dumps(
+                {
+                    "failed_windows": [
+                        {"window": idx + 1, "error": msg}
+                        for idx, msg in sorted(errors.items())
+                    ],
+                    "failed_count": len(errors),
+                    "total_windows": n_win,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        failed = "；".join(f"窗口{idx + 1}: {msg}" for idx, msg in sorted(errors.items()))
+        _log.warning(
+            "assemble 拆题有 %s/%s 个窗口失败，已继续导出其余题目：%s",
+            len(errors),
+            n_win,
+            failed,
+        )
     _log.info("lecture-scan assemble: %s 道题 -> %s", len(items), out_path)
     return items
 
@@ -673,6 +784,7 @@ def _run_scan_assemble_core(
         "raw_text_file": str(raw_path),
         "n_questions": len(items),
         "assembled_json": str(out / "assembled_questions.json"),
+        "assemble_errors": str(out / "assemble_errors.json") if (out / "assemble_errors.json").is_file() else "",
         "assembled_xlsx": assembled_xlsx,
         "章节标题": chapter_title,
         "items": items,
@@ -786,27 +898,32 @@ def run_lecture_scan_pipeline(
 
     lc_summary: dict[str, Any] | None = None
     docx_path = lecture_scan_handout_docx_path(out, chapter_title)
-    if not skip_lecture_content and items:
-        cfg = load_config(config_path)
-        lc_workers = _resolve_scan_lecture_workers(cfg, len(items))
-        _log.info(
-            "lecture-scan 阶段3 讲课内容：%s 道题，并行 max_workers=%s（拆题完成后启动）",
-            len(items),
-            lc_workers,
-        )
-        if chapter_title:
-            _log.info("lecture-scan 讲义 Word：%s（章节标题=%s）", docx_path.name, chapter_title)
-        lc_summary = run_lecture_content_on_refined_rows(
-            refined_rows,
-            out_docx=docx_path,
-            write_stream_csv=False,
-            write_xlsx=False,
-            write_jsonl=False,
-            config_path=config_path,
-            model=lecture_model,
-            max_workers=lc_workers,
-            on_progress=on_lecture_progress,
-        )
+    if not skip_lecture_content:
+        if items:
+            cfg = load_config(config_path)
+            lc_workers = _resolve_scan_lecture_workers(cfg, len(items))
+            _log.info(
+                "lecture-scan 阶段3 讲课内容：%s 道题，并行 max_workers=%s（拆题完成后启动）",
+                len(items),
+                lc_workers,
+            )
+            if chapter_title:
+                _log.info("lecture-scan 讲义 Word：%s（章节标题=%s）", docx_path.name, chapter_title)
+            lc_summary = run_lecture_content_on_refined_rows(
+                refined_rows,
+                out_docx=docx_path,
+                write_stream_csv=False,
+                write_xlsx=False,
+                write_jsonl=False,
+                config_path=config_path,
+                model=lecture_model,
+                max_workers=lc_workers,
+                on_progress=on_lecture_progress,
+            )
+        else:
+            write_lecture_handout_docx(docx_path, [])
+            lc_summary = {"n_pending": 0, "out_docx": str(docx_path)}
+            _log.warning("assemble 未得到题目，已生成空讲义 Word：%s", docx_path)
 
     return {
         **core,
