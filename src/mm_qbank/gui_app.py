@@ -177,6 +177,7 @@ def _write_batch_done(
         "batch_out": str(batch_out.resolve()),
         "mode": sm_b.get("mode") or "",
         "n_questions": sm_b.get("n_questions", 0),
+        "assemble_errors": sm_b.get("assemble_errors", ""),
         "docx": sm_b.get("out_docx", ""),
         "xlsx": sm_b.get("out_xlsx") or (sm_b.get("refine") or {}).get("out_xlsx", ""),
         "manifest": sm_b.get("manifest", ""),
@@ -683,6 +684,7 @@ def main() -> None:
                                     "docx": prev.get("docx", ""),
                                     "xlsx": prev.get("xlsx", ""),
                                     "n_questions": prev.get("n_questions", 0),
+                                    "assemble_errors": prev.get("assemble_errors", ""),
                                 }
                             )
                         except Exception:  # noqa: BLE001
@@ -736,6 +738,7 @@ def main() -> None:
                             "docx": sm_b.get("out_docx", ""),
                             "xlsx": sm_b.get("out_xlsx") or (sm_b.get("refine") or {}).get("out_xlsx", ""),
                             "n_questions": sm_b.get("n_questions", 0),
+                            "assemble_errors": sm_b.get("assemble_errors", ""),
                         }
                     )
                     _write_batch_done(batch_out, batch_src, wd, sm_b, summaries)
@@ -744,6 +747,11 @@ def main() -> None:
                     n_questions = sum(int(x.get("n_questions", 0) or 0) for x in summaries)
                     first_docx = next((str(x.get("docx") or "") for x in summaries if x.get("docx")), "")
                     first_xlsx = next((str(x.get("xlsx") or "") for x in summaries if x.get("xlsx")), "")
+                    assemble_errors = [
+                        str(x.get("assemble_errors") or "")
+                        for x in summaries
+                        if x.get("assemble_errors")
+                    ]
                     sm_acc = {
                         "cancelled": False,
                         "mode": mode,
@@ -753,6 +761,7 @@ def main() -> None:
                         "n_questions": n_questions,
                         "out_docx": first_docx,
                         "out_xlsx": first_xlsx,
+                        "assemble_errors": assemble_errors,
                     }
             except Exception as ex:  # noqa: BLE001
                 err = str(ex)
@@ -784,7 +793,11 @@ def main() -> None:
             if mode == "lecture":
                 st_lbl.config(text="完成（教师讲解）", foreground="green")
                 docx = s.get("out_docx") or ""
-                msg = f"拆题 {s.get('n_questions', 0)} 道\n讲义 Word:\n{docx or '（未生成）'}\n\n{od}"
+                err_paths = s.get("assemble_errors") or []
+                err_note = ""
+                if err_paths:
+                    err_note = "\n部分窗口失败，详情文件:\n" + "\n".join(str(p) for p in err_paths)
+                msg = f"拆题 {s.get('n_questions', 0)} 道\n讲义 Word:\n{docx or '（未生成）'}{err_note}\n\n{od}"
             else:
                 st_lbl.config(text="完成（题目修正）", foreground="green")
                 xlsx = s.get("out_xlsx") or (s.get("refine") or {}).get("out_xlsx", "")
