@@ -17,6 +17,16 @@ def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def reload_env() -> None:
+    """重新读取项目根 ``.env`` 并**覆盖**已存在的环境变量。
+
+    ``python-dotenv`` 默认不覆盖进程里已有的变量，这会导致运行中修改 ``.env``
+    后旧值一直残留、必须重启才生效。这里显式 ``override=True``，便于 GUI / 流水线
+    在每次运行前实时读取最新的 ``.env``。
+    """
+    load_dotenv(project_root() / ".env", override=True)
+
+
 def vlm_settings() -> dict[str, str | None]:
     """
     多模态 VLM 网关：``VLM_BASE_URL``、``VLM_API_KEY``、``VLM_MODEL``（未设模型时默认 ``gpt-4o``）。
@@ -117,7 +127,7 @@ def resolve_llm_model(cfg: dict[str, Any], *, override: str | None = None) -> st
 
 def load_config(config_path: Path | None = None) -> dict[str, Any]:
     root = project_root()
-    load_dotenv(root / ".env")
+    reload_env()
     if config_path is not None:
         path = config_path
     else:

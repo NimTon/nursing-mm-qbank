@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from mm_qbank.config import (
     llm_fallback_settings,
     llm_text_settings,
     project_root,
+    reload_env,
     resolve_llm_model,
     resolve_vlm_model,
     vlm_settings,
@@ -91,3 +93,27 @@ def test_resolve_llm_model_yaml_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("LLM_MODEL", raising=False)
     cfg = {"refine": {"model": "qwen3-max"}}
     assert resolve_llm_model(cfg) == "qwen3-max"
+
+
+def test_reload_env_overrides_existing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """修改 .env 后 reload_env 应覆盖进程里已存在的旧值（无需重启）。"""
+    env_file = tmp_path / ".env"
+    env_file.write_text("MM_QBANK_RELOAD_TEST=first\n", encoding="utf-8")
+    monkeypatch.setattr("mm_qbank.config.project_root", lambda: tmp_path)
+    monkeypatch.setenv("MM_QBANK_RELOAD_TEST", "stale")
+    reload_env()
+    assert os.environ["MM_QBANK_RELOAD_TEST"] == "first"
+    env_file.write_text("MM_QBANK_RELOAD_TEST=second\n", encoding="utf-8")
+    reload_env()
+    assert os.environ["MM_QBANK_RELOAD_TEST"] == "second"
+
+
+def test_load_config_rereads_yaml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """load_config 每次调用都重新读取 yaml，改完无需重启。"""
+    monkeypatch.setattr("mm_qbank.config.project_root", lambda: tmp_path)
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text("refine:\n  max_workers: 1\n", encoding="utf-8")
+    assert load_config(cfg_file)["refine"]["max_workers"] == 1
+    cfg_file.write_text("refine:\n  max_workers: 9\n", encoding="utf-8")
+    assert load_config(cfg_file)["refine"]["max_workers"] == 9
+
