@@ -52,7 +52,6 @@ except ImportError as e:  # noqa: F841
 else:
     _tk_import_error = None
 
-from dotenv import load_dotenv
 from PIL import Image  # noqa: F401
 
 try:
@@ -61,9 +60,13 @@ except Exception:  # noqa: BLE001
     sv_ttk = None  # type: ignore[assignment]
 
 from mm_qbank import __version__
-from mm_qbank.config import load_config, llm_text_settings, project_root, vlm_settings
+from mm_qbank.config import load_config, llm_text_settings, project_root, reload_env, vlm_settings
 from mm_qbank.logging_utils import configure_logging
-from mm_qbank.pipeline.lecture_scan_run import run_correction_scan_pipeline, run_lecture_scan_pipeline
+from mm_qbank.pipeline.lecture_scan_run import (
+    detect_resume_state,
+    run_correction_scan_pipeline,
+    run_lecture_scan_pipeline,
+)
 from mm_qbank.pipeline.scan_pages import list_input_images
 
 _LOG_QUEUE: "queue.Queue[str] | None" = None
@@ -249,7 +252,7 @@ def main() -> None:
         print("当前解释器未带 tkinter。", file=sys.stderr)  # noqa: T201
         raise SystemExit(1) from _tk_import_error
 
-    load_dotenv(project_root() / ".env")
+    reload_env()
     _LOG_QUEUE = queue.Queue()
     configure_logging(verbose=False, quiet=False)
     th = _TextQueueHandler()
@@ -342,7 +345,7 @@ def main() -> None:
     ).pack(side=tk.LEFT)
     if _font_mono is not None:
         _install_gui_mascot_strip(fr_top_right, _font_mono)
-    btn_dir = ttk.Button(fr_top_bar, text="选择图片文件夹…")
+    btn_dir = ttk.Button(fr_top_bar, text="选择图片文件夹或工作目录…")
     btn_dir.pack(side=tk.LEFT)
     lbl_in = ttk.Label(fr_top, text="未选择", foreground="#666")
     lbl_in.pack(anchor=tk.W, pady=(4, 0))
@@ -375,6 +378,27 @@ def main() -> None:
         wd = work_dir[0]
         if not wd or not wd.is_dir():
             return
+        st = detect_resume_state(wd)
+        if st.get("resumable"):
+            done = [
+                nm
+                for nm, k in (
+                    ("VLM识别", "has_scan"),
+                    ("拆题", "has_assemble"),
+                    ("讲课内容", "has_docx"),
+                    ("教材修正", "has_xlsx"),
+                )
+                if st.get(k)
+            ]
+            extra = f"（{st.get('n_items', 0)} 题）" if st.get("has_assemble") else ""
+            lbl_in.config(
+                text=(
+                    f"工作目录: {wd}\n检测到流水线中间产物{extra}，将断点续跑，"
+                    f"跳过已完成阶段：{('、'.join(done)) or '无'}"
+                ),
+                foreground="#0a7",
+            )
+            return
         if folder_batch_var.get():
             batches = _dirs_with_direct_images_dfs(wd)
             nic = sum(len(_list_direct_images_in_dir(b)) for b in batches)
@@ -386,13 +410,17 @@ def main() -> None:
     folder_batch_var.trace_add("write", lambda *_: _refresh_input_label())
 
     def on_pick_dir() -> None:
-        p = filedialog.askdirectory(title="选择含图片的文件夹", mustexist=True)
+        p = filedialog.askdirectory(title="选择图片文件夹或已有流水线输出目录", mustexist=True)
         if not p:
             return
         work_dir[0] = Path(p)
         _refresh_input_label()
-        if not folder_batch_var.get() and not _list_images(Path(p)):
-            messagebox.showwarning("提示", "该目录下没有支持的图片。")
+        if (
+            not detect_resume_state(Path(p)).get("resumable")
+            and not folder_batch_var.get()
+            and not _list_images(Path(p))
+        ):
+            messagebox.showwarning("提示", "该目录下没有支持的图片，也不是可续跑的流水线输出目录。")
 
     btn_dir["command"] = on_pick_dir
 
@@ -460,6 +488,24 @@ def main() -> None:
 
     web_search_var.trace_add("write", lambda *_: _persist_web_search())
     gui_llm_persist_cb.append(_persist_web_search)
+
+    def _reload_from_disk() -> None:
+        """运行前实时重读 ``.env`` 与 ``configs/default.yaml``。
+
+        这样在 GUI 运行过程中修改配置后，无需重启即可在下次「开始」时生效。
+        """
+        reload_env()
+        try:
+            cfg = load_config(None)
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(cfg, dict):
+            return
+        rcfg = dict(cfg.get("refine") or {})
+        lccfg = dict(cfg.get("lecture_content") or {})
+        ws = bool(rcfg.get("web_search", False)) or bool(lccfg.get("web_search", False))
+        if web_search_var.get() != ws:
+            web_search_var.set(ws)
 
     fr_log = ttk.LabelFrame(content, text="日志", padding=4)
     fr_log.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
@@ -589,8 +635,11 @@ def main() -> None:
             messagebox.showwarning("提示", "请先选择图片文件夹。")
             return
         mode = pipeline_mode_var.get()
+        resume = bool(detect_resume_state(wd).get("resumable"))
         folder_batches: list[Path] | None = None
-        if folder_batch_var.get():
+        if resume:
+            n = 0
+        elif folder_batch_var.get():
             folder_batches = _dirs_with_direct_images_dfs(wd)
             if not folder_batches:
                 messagebox.showwarning("提示", "分批模式：没有含直属图片的文件夹层。")
@@ -601,17 +650,26 @@ def main() -> None:
             if n < 1:
                 messagebox.showwarning("提示", "文件夹内没有可处理的图片。")
                 return
+        _reload_from_disk()
+        _append_t("\n" + _env_startup_hint())
         run_cancel.clear()
         user_paused[0] = False
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        src_name = _safe_name(wd.name) if wd.name else "input"
-        prefix = "lecture_gui" if mode == "lecture" else "correction_gui"
-        out = project_root() / "data" / "out" / f"{prefix}_{ts}_{src_name}"
-        out.mkdir(parents=True, exist_ok=True)
+        if resume:
+            out = wd.resolve()
+            _append_t("断点续跑：检测到已有中间产物，将跳过已完成阶段\n")
+        else:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            src_name = _safe_name(wd.name) if wd.name else "input"
+            prefix = "lecture_gui" if mode == "lecture" else "correction_gui"
+            out = project_root() / "data" / "out" / f"{prefix}_{ts}_{src_name}"
+            out.mkdir(parents=True, exist_ok=True)
         last_out[0] = out
         lbl_path.config(text=f"本次输出: {out.resolve()}", foreground="black")
         mode_label = "教师讲解" if mode == "lecture" else "题目修正"
-        st_lbl.config(text=f"合计 {n} 张 · 0%（{mode_label}）")
+        if resume:
+            st_lbl.config(text=f"断点续跑 · 0%（{mode_label}）")
+        else:
+            st_lbl.config(text=f"合计 {n} 张 · 0%（{mode_label}）")
         _set_input_state(tk.DISABLED)
         _set_run_btns(True, False)
         btn_ref["state"] = tk.DISABLED
@@ -709,6 +767,7 @@ def main() -> None:
                                 on_vlm_page_done=on_vlm,
                                 on_assemble_done=lambda: root.after(0, lambda: st_lbl.config(text="LLM 拆题与讲课内容…")),
                                 on_lecture_progress=on_final,
+                                resume=resume,
                             )
                         else:
                             sm_b = run_correction_scan_pipeline(
@@ -720,6 +779,7 @@ def main() -> None:
                                 on_vlm_page_done=on_vlm,
                                 on_assemble_done=lambda: root.after(0, lambda: st_lbl.config(text="LLM 拆题与教材修正…")),
                                 on_refine_progress=on_final,
+                                resume=resume,
                             )
                     finally:
                         if staging:
