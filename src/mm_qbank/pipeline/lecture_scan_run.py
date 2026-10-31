@@ -159,6 +159,52 @@ def lecture_scan_handout_docx_path(out_dir: Path, chapter_title: str) -> Path:
     return (out_dir / "lecture_scan_讲课稿.docx").resolve()
 
 
+def detect_resume_state(out_dir: Path) -> dict[str, Any]:
+    """检查流水线输出目录中已有的中间产物，判断断点续跑可跳过哪些阶段。
+
+    返回字段：
+    - ``resumable``：目录看起来是流水线输出目录（存在任一阶段产物）
+    - ``has_scan`` / ``n_pages``：``scan_pages/scan_pages.jsonl`` 是否已有 VLM 识别结果
+    - ``has_assemble`` / ``n_items``：``assembled_questions.json`` 是否已有拆题结果
+    - ``has_docx`` / ``docx``：讲义 Word（教师讲解分支最终产物）是否已生成
+    - ``has_xlsx`` / ``xlsx``：修正 xlsx（题目修正分支最终产物）是否已生成
+    - ``items``：已有拆题结果（供续跑直接使用）
+    - ``manifest``：识别清单路径（可能为空串）
+    """
+    out = Path(out_dir)
+    man = out / _SCAN_SUBDIR / _SCAN_MANIFEST
+    man_rows: list[dict[str, Any]] = _read_scan_manifest(man) if man.is_file() else []
+    items: list[dict[str, Any]] = []
+    assembled = out / "assembled_questions.json"
+    if assembled.is_file():
+        try:
+            data = json.loads(assembled.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            items = [
+                x
+                for x in data["items"]
+                if isinstance(x, dict) and str(x.get("问题") or x.get("stem") or "").strip()
+            ]
+    docx = next(iter(sorted(out.glob("*_讲课稿.docx"))), None)
+    xlsx = next(iter(sorted(out.glob("*_修正.xlsx"))), None)
+    has_scan, has_assemble = bool(man_rows), bool(items)
+    return {
+        "resumable": has_scan or has_assemble or docx is not None or xlsx is not None,
+        "has_scan": has_scan,
+        "n_pages": len(man_rows),
+        "has_assemble": has_assemble,
+        "n_items": len(items),
+        "has_docx": docx is not None,
+        "docx": str(docx) if docx else "",
+        "has_xlsx": xlsx is not None,
+        "xlsx": str(xlsx) if xlsx else "",
+        "items": items,
+        "manifest": str(man.resolve()) if man.is_file() else "",
+    }
+
+
 def sort_scan_pages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """按文件顺序（file_order，即输入图片顺序）排序。
 
@@ -731,22 +777,43 @@ def _run_scan_assemble_core(
     on_vlm_page_done: Callable[[int, int], None] | None,
     on_assemble_done: Callable[[], None] | None,
     write_assembled_xlsx: bool = True,
+    resume: bool = False,
 ) -> dict[str, Any]:
-    """VLM 扫描 → 按页码拼接 → LLM 拆题（两分支共用）。"""
-    vlm_sum = run_lecture_scan_vlm(
-        input_dir=input_dir,
-        out_dir=out,
-        config_path=config_path,
-        model=vlm_model,
-        cancel_event=cancel_event,
-        paused=paused,
-        on_page_done=on_vlm_page_done,
-    )
-    if vlm_sum.get("cancelled"):
-        return {**vlm_sum, "stage": "vlm_cancelled", "items": [], "refined_rows": []}
+    """VLM 扫描 → 按页码拼接 → LLM 拆题（两分支共用）。
 
-    man_path = Path(str(vlm_sum["manifest"]))
-    rows = _read_scan_manifest(man_path)
+    ``resume=True`` 时检测目录中已有中间产物：有 ``scan_pages/scan_pages.jsonl``
+    则跳过 VLM 识别；有 ``assembled_questions.json`` 则跳过 LLM 拆题。
+    """
+    state = detect_resume_state(out) if resume else {}
+    man_path = (out / _SCAN_SUBDIR / _SCAN_MANIFEST).resolve()
+    if resume and state.get("has_scan") and man_path.is_file():
+        rows = _read_scan_manifest(man_path)
+        _log.info("断点续跑：检测到已有 VLM 识别结果（%s 页），跳过阶段1", len(rows))
+        vlm_sum: dict[str, Any] = {
+            "n_pages": len(rows),
+            "manifest": str(man_path),
+            "out_dir": str(out),
+            "model": "",
+            "max_workers": 0,
+            "cancelled": False,
+            "resumed": True,
+        }
+        if on_vlm_page_done:
+            on_vlm_page_done(len(rows), max(1, len(rows)))
+    else:
+        vlm_sum = run_lecture_scan_vlm(
+            input_dir=input_dir,
+            out_dir=out,
+            config_path=config_path,
+            model=vlm_model,
+            cancel_event=cancel_event,
+            paused=paused,
+            on_page_done=on_vlm_page_done,
+        )
+        if vlm_sum.get("cancelled"):
+            return {**vlm_sum, "stage": "vlm_cancelled", "items": [], "refined_rows": []}
+        man_path = Path(str(vlm_sum["manifest"]))
+        rows = _read_scan_manifest(man_path)
     if not rows:
         raise ValueError("scan manifest 为空")
     sorted_pages = sort_scan_pages(rows)
@@ -756,15 +823,19 @@ def _run_scan_assemble_core(
     raw_path = (out / "assembled_raw.txt").resolve()
     raw_path.write_text(raw_text, encoding="utf-8")
 
-    _log.info("scan 阶段2 LLM 拆题：滑窗拆题（%s 字符，%s 页）", len(raw_text), raw_text.count(_PAGE_MARKER.format(page="").rstrip()))
-    items = run_lecture_scan_assemble(
-        raw_text=raw_text,
-        out_dir=out,
-        config_path=config_path,
-        model=assemble_model,
-        cancel_event=cancel_event,
-        paused=paused,
-    )
+    if resume and state.get("has_assemble"):
+        items = list(state.get("items") or [])
+        _log.info("断点续跑：检测到已有拆题结果（%s 题），跳过阶段2", len(items))
+    else:
+        _log.info("scan 阶段2 LLM 拆题：滑窗拆题（%s 字符，%s 页）", len(raw_text), raw_text.count(_PAGE_MARKER.format(page="").rstrip()))
+        items = run_lecture_scan_assemble(
+            raw_text=raw_text,
+            out_dir=out,
+            config_path=config_path,
+            model=assemble_model,
+            cancel_event=cancel_event,
+            paused=paused,
+        )
     if on_assemble_done:
         on_assemble_done()
 
@@ -805,6 +876,7 @@ def run_correction_scan_pipeline(
     on_vlm_page_done: Callable[[int, int], None] | None = None,
     on_assemble_done: Callable[[], None] | None = None,
     on_refine_progress: Callable[[int, int], None] | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """题目修正分支：与教师讲解相同 scan+assemble，终步为教材向修正（无卷面解析时 LLM 生成）。"""
     root = project_root()
@@ -822,6 +894,7 @@ def run_correction_scan_pipeline(
         on_vlm_page_done=on_vlm_page_done,
         on_assemble_done=on_assemble_done,
         write_assembled_xlsx=True,
+        resume=resume,
     )
     if core.get("cancelled") or core.get("stage") == "vlm_cancelled":
         return {**core, "stage": "vlm_cancelled"}
@@ -834,6 +907,15 @@ def run_correction_scan_pipeline(
         if safe:
             xlsx_name = f"{safe}_修正.xlsx"
     out_xlsx = (out / xlsx_name).resolve()
+
+    if resume and out_xlsx.is_file() and out_xlsx.stat().st_size > 0:
+        _log.info("断点续跑：检测到已有修正结果 %s，跳过阶段3", out_xlsx.name)
+        return {
+            **core,
+            "refine": {"out_xlsx": str(out_xlsx), "n_pending": 0, "resumed": True},
+            "out_xlsx": str(out_xlsx),
+            "stage": "complete",
+        }
 
     cfg = load_config(config_path)
     rf_workers = _resolve_scan_refine_workers(cfg, len(refined_rows))
@@ -868,6 +950,7 @@ def run_lecture_scan_pipeline(
     on_vlm_page_done: Callable[[int, int], None] | None = None,
     on_assemble_done: Callable[[], None] | None = None,
     on_lecture_progress: Callable[[int, int], None] | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """
     教师讲解独立分支：VLM 逐页扫描 → 按页码拼接 → LLM 拆题 → 单题讲课内容 → Word。
@@ -888,6 +971,7 @@ def run_lecture_scan_pipeline(
         on_vlm_page_done=on_vlm_page_done,
         on_assemble_done=on_assemble_done,
         write_assembled_xlsx=False,
+        resume=resume,
     )
     if core.get("cancelled") or core.get("stage") == "vlm_cancelled":
         return core
@@ -898,7 +982,10 @@ def run_lecture_scan_pipeline(
 
     lc_summary: dict[str, Any] | None = None
     docx_path = lecture_scan_handout_docx_path(out, chapter_title)
-    if not skip_lecture_content:
+    if resume and docx_path.is_file() and docx_path.stat().st_size > 0:
+        _log.info("断点续跑：检测到已有讲义 Word %s，跳过阶段3", docx_path.name)
+        lc_summary = {"out_docx": str(docx_path), "n_pending": 0, "resumed": True}
+    elif not skip_lecture_content:
         if items:
             cfg = load_config(config_path)
             lc_workers = _resolve_scan_lecture_workers(cfg, len(items))
