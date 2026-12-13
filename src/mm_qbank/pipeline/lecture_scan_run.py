@@ -322,11 +322,11 @@ def run_lecture_scan_vlm(
     cancel_event: threading.Event | None = None,
     paused: Callable[[], bool] | None = None,
     on_page_done: Callable[[int, int], None] | None = None,
+    recursive: bool = True,
 ) -> dict[str, Any]:
     """阶段 1：每张图 VLM 输出页码 + 逐行原文。"""
     cfg = load_config(config_path)
     vs = vlm_settings()
-    vf = vlm_fallback_settings()
     if not vs.get("api_key"):
         raise ValueError("未配置 VLM_API_KEY")
     lsc = _scan_cfg(cfg)
@@ -344,21 +344,23 @@ def run_lecture_scan_vlm(
     root = project_root()
     out = (out_dir or (root / "data" / "out" / "lecture_scan")).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    images = list_input_images(input_dir)
+    images = list_input_images(input_dir, recursive=recursive)
     if not images:
         raise FileNotFoundError(f"目录中未找到图片: {input_dir}")
 
     p_sys, p_user = lecture_scan_vlm_prompts()
     api_key = str(vs.get("api_key"))
     base_url = vs.get("base_url") or None
-    fallback_vlm: OpenAICompatClient | None = None
-    fallback_vlm_model = vf.get("mm_model")
-    if vf.get("api_key") and fallback_vlm_model:
-        fallback_vlm = OpenAICompatClient(
-            api_key=str(vf["api_key"]),
-            base_url=vf.get("base_url") or None,
-        )
-        _log.info("lecture-scan 已配置备用 VLM：%s", fallback_vlm_model)
+    fallback_vlms: list[tuple[int, OpenAICompatClient, str]] = []
+    for number in (1, 2):
+        settings = vlm_fallback_settings(second=number == 2)
+        fallback_key = settings["api_key"]
+        fallback_model = settings["mm_model"]
+        if fallback_key and fallback_model:
+            client = OpenAICompatClient(api_key=fallback_key, base_url=settings["base_url"])
+            fallback_vlms.append((number, client, fallback_model))
+            _log.info("lecture-scan 已配置第 %s 套备用 VLM：%s", number, fallback_model)
+    vlm_route = RouteState()
     n_img = len(images)
     max_workers = _resolve_scan_vlm_workers(cfg, n_img)
     _log.info(
@@ -757,6 +759,7 @@ def _run_scan_assemble_core(
     on_assemble_done: Callable[[], None] | None,
     write_assembled_xlsx: bool = True,
     resume: bool = False,
+    recursive: bool = True,
 ) -> dict[str, Any]:
     """VLM 扫描 → 按页码拼接 → LLM 拆题（两分支共用）。
 
@@ -788,6 +791,7 @@ def _run_scan_assemble_core(
             cancel_event=cancel_event,
             paused=paused,
             on_page_done=on_vlm_page_done,
+            recursive=recursive,
         )
         if vlm_sum.get("cancelled"):
             return {**vlm_sum, "stage": "vlm_cancelled", "items": [], "refined_rows": []}
@@ -930,6 +934,7 @@ def run_lecture_scan_pipeline(
     on_assemble_done: Callable[[], None] | None = None,
     on_lecture_progress: Callable[[int, int], None] | None = None,
     resume: bool = False,
+    recursive: bool = True,
 ) -> dict[str, Any]:
     """
     教师讲解独立分支：VLM 逐页扫描 → 按页码拼接 → LLM 拆题 → 单题讲课内容 → Word。
@@ -951,6 +956,7 @@ def run_lecture_scan_pipeline(
         on_assemble_done=on_assemble_done,
         write_assembled_xlsx=False,
         resume=resume,
+        recursive=recursive,
     )
     if core.get("cancelled") or core.get("stage") == "vlm_cancelled":
         return core

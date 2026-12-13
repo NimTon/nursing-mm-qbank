@@ -1,5 +1,5 @@
 """
-图形界面：教师讲解 / 题目修正 两分支（共用 scan → assemble 流程）。
+图形界面：教师讲解分支 + 一键分章（微信聊天记录 → 按章节拆分文件夹）。
 
 运行：mm-qbank-gui  或  python -m mm_qbank.gui_app
 """
@@ -64,10 +64,9 @@ from mm_qbank.config import load_config, llm_text_settings, project_root, reload
 from mm_qbank.logging_utils import configure_logging
 from mm_qbank.pipeline.lecture_scan_run import (
     detect_resume_state,
-    run_correction_scan_pipeline,
     run_lecture_scan_pipeline,
 )
-from mm_qbank.pipeline.scan_pages import list_input_images
+from mm_qbank.wechat_split import SplitPlan, apply_split, plan_split, summary_lines
 
 _LOG_QUEUE: "queue.Queue[str] | None" = None
 _IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp"})
@@ -113,12 +112,6 @@ def _reveal_dir(path: Path) -> None:
         subprocess.Popen(["open", s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         subprocess.Popen(["xdg-open", s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def _list_images(d: Path) -> list[Path]:
-    if not d.is_dir():
-        return []
-    return list_input_images(d)
 
 
 def _list_direct_images_in_dir(d: Path) -> list[Path]:
@@ -263,7 +256,7 @@ def main() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
     root = tk.Tk()
-    root.title(f"nursing-mm-qbank v{__version__} · 教师讲解 · 题目修正")
+    root.title(f"nursing-mm-qbank v{__version__} · 教师讲解")
     root.geometry("1200x780")
     root.minsize(720, 520)
     if sv_ttk is not None:
@@ -322,8 +315,7 @@ def main() -> None:
     user_paused: list[bool] = [False]
     is_running: list[bool] = [False]
     gui_llm_persist_cb: list[Any] = []
-    folder_batch_var = tk.BooleanVar(value=False)
-    pipeline_mode_var = tk.StringVar(value="lecture")
+    folder_batch_var = tk.BooleanVar(value=True)
 
     fr_top = ttk.LabelFrame(content, text="图片输入", padding=8)
     fr_top.pack(fill=tk.X, padx=8, pady=4)
@@ -340,16 +332,26 @@ def main() -> None:
     ).pack(side=tk.LEFT, padx=(0, 6))
     ttk.Label(
         fr_ver,
-        text="教师讲解 · 题目修正",
+        text="教师讲解",
         foreground="#666",
     ).pack(side=tk.LEFT)
     if _font_mono is not None:
         _install_gui_mascot_strip(fr_top_right, _font_mono)
     btn_dir = ttk.Button(fr_top_bar, text="选择图片文件夹或工作目录…")
     btn_dir.pack(side=tk.LEFT)
+    btn_split = ttk.Button(fr_top_bar, text="一键分章…")
+    btn_split.pack(side=tk.LEFT, padx=(6, 0))
     lbl_in = ttk.Label(fr_top, text="未选择", foreground="#666")
     lbl_in.pack(anchor=tk.W, pady=(4, 0))
-    lbl_thumb_note = ttk.Label(fr_top, text="选择含图文件夹后点击「开始」。", foreground="#666", wraplength=780)
+    lbl_thumb_note = ttk.Label(
+        fr_top,
+        text=(
+            "「一键分章」：选一个文件夹 → 粘贴微信聊天记录 → 图片按章节自动分到子文件夹，"
+            "分完可直接点「开始」。"
+        ),
+        foreground="#666",
+        wraplength=780,
+    )
     lbl_thumb_note.pack(anchor=tk.W, pady=(2, 0))
 
     chk_folder_batch = ttk.Checkbutton(
@@ -361,18 +363,10 @@ def main() -> None:
 
     fr_mode = ttk.LabelFrame(fr_top, text="处理分支", padding=4)
     fr_mode.pack(fill=tk.X, pady=(6, 0))
-    ttk.Radiobutton(
+    ttk.Label(
         fr_mode,
         text="教师讲解：逐图 VLM → 按页码拼接 → LLM 拆题 → 生成讲课 Word",
-        variable=pipeline_mode_var,
-        value="lecture",
     ).pack(anchor=tk.W)
-    ttk.Radiobutton(
-        fr_mode,
-        text="题目修正：相同 scan+拆题流程 → 教材向修正（无卷面解析时 LLM 生成解析）→ 导出 xlsx",
-        variable=pipeline_mode_var,
-        value="correction",
-    ).pack(anchor=tk.W, pady=(2, 0))
 
     def _refresh_input_label() -> None:
         wd = work_dir[0]
@@ -404,8 +398,8 @@ def main() -> None:
             nic = sum(len(_list_direct_images_in_dir(b)) for b in batches)
             lbl_in.config(text=f"文件夹: {wd}  （分批 {len(batches)} 层，{nic} 张直属图）", foreground="black")
         else:
-            n = len(_list_images(wd))
-            lbl_in.config(text=f"文件夹: {wd}  （共 {n} 张）", foreground="black")
+            n = len(_list_direct_images_in_dir(wd))
+            lbl_in.config(text=f"文件夹: {wd}  （本层 {n} 张；不分批只处理本层）", foreground="black")
 
     folder_batch_var.trace_add("write", lambda *_: _refresh_input_label())
 
@@ -418,7 +412,7 @@ def main() -> None:
         if (
             not detect_resume_state(Path(p)).get("resumable")
             and not folder_batch_var.get()
-            and not _list_images(Path(p))
+            and not _list_direct_images_in_dir(Path(p))
         ):
             messagebox.showwarning("提示", "该目录下没有支持的图片，也不是可续跑的流水线输出目录。")
 
@@ -605,6 +599,7 @@ def main() -> None:
 
     def _set_input_state(state: str) -> None:
         btn_dir["state"] = state
+        btn_split["state"] = state
         chk_folder_batch["state"] = state
 
     def _reset_ui(*, keep_out: bool = True) -> None:
@@ -634,7 +629,7 @@ def main() -> None:
         if not wd or not wd.is_dir():
             messagebox.showwarning("提示", "请先选择图片文件夹。")
             return
-        mode = pipeline_mode_var.get()
+        mode = "lecture"
         resume = bool(detect_resume_state(wd).get("resumable"))
         folder_batches: list[Path] | None = None
         if resume:
@@ -646,7 +641,7 @@ def main() -> None:
                 return
             n = sum(len(_list_direct_images_in_dir(b)) for b in folder_batches)
         else:
-            n = len(_list_images(wd))
+            n = len(_list_direct_images_in_dir(wd))
             if n < 1:
                 messagebox.showwarning("提示", "文件夹内没有可处理的图片。")
                 return
@@ -660,12 +655,11 @@ def main() -> None:
         else:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             src_name = _safe_name(wd.name) if wd.name else "input"
-            prefix = "lecture_gui" if mode == "lecture" else "correction_gui"
-            out = project_root() / "data" / "out" / f"{prefix}_{ts}_{src_name}"
+            out = project_root() / "data" / "out" / f"lecture_gui_{ts}_{src_name}"
             out.mkdir(parents=True, exist_ok=True)
         last_out[0] = out
         lbl_path.config(text=f"本次输出: {out.resolve()}", foreground="black")
-        mode_label = "教师讲解" if mode == "lecture" else "题目修正"
+        mode_label = "教师讲解"
         if resume:
             st_lbl.config(text=f"断点续跑 · 0%（{mode_label}）")
         else:
@@ -688,21 +682,23 @@ def main() -> None:
         def on_vlm(done: int, total: int) -> None:
             v = int(400 * done / max(1, total))
             bi, nbt = batch_prog["idx"], batch_prog["n"]
+            tag = f"[批次 {bi + 1}/{nbt}] " if nbt > 1 else ""
 
             def u() -> None:
                 pb["value"] = scale_prog(v, bi, nbt)
-                st_lbl.config(text=f"VLM {done}/{total} · {100 * done // max(1, total)}%")
+                st_lbl.config(text=f"{tag}VLM {done}/{total} · {100 * done // max(1, total)}%")
 
             root.after(0, u)
 
         def on_final(done: int, total: int) -> None:
             v = 400 + int(600 * done / max(1, total))
             bi, nbt = batch_prog["idx"], batch_prog["n"]
-            label = "讲课" if mode == "lecture" else "修正"
+            label = "讲课"
+            tag = f"[批次 {bi + 1}/{nbt}] " if nbt > 1 else ""
 
             def u() -> None:
                 pb["value"] = scale_prog(v, bi, nbt)
-                st_lbl.config(text=f"{label} {done}/{total}")
+                st_lbl.config(text=f"{tag}{label} {done}/{total} · {100 * done // max(1, total)}%")
 
             root.after(0, u)
 
@@ -728,6 +724,17 @@ def main() -> None:
                         sm_acc = {"cancelled": True, "mode": mode, "out_dir": str(out)}
                         break
                     batch_out.mkdir(parents=True, exist_ok=True)
+                    batch_name = (
+                        _folder_batch_display_name(batch_src, wd) if folder_batches else batch_src.name
+                    )
+                    if len(loops) > 1:
+                        _append_t(f"\n[批次 {bi + 1}/{len(loops)}] {batch_name}\n")
+                        root.after(
+                            0,
+                            lambda i=bi, n=len(loops), nm=batch_name: st_lbl.config(
+                                text=f"[批次 {i + 1}/{n}] {nm} · 0%"
+                            ),
+                        )
 
                     # --- 批次级断点恢复：若已有 .done 标记则跳过该批次 ---
                     batch_done_marker = batch_out / "_batch_done.json"
@@ -757,30 +764,20 @@ def main() -> None:
                             shutil.copy2(img, staging / img.name)
                         pipeline_in = staging
                     try:
-                        if mode == "lecture":
-                            sm_b = run_lecture_scan_pipeline(
-                                input_dir=pipeline_in,
-                                out_dir=batch_out,
-                                config_path=None,
-                                cancel_event=run_cancel,
-                                paused=paused_fn,
-                                on_vlm_page_done=on_vlm,
-                                on_assemble_done=lambda: root.after(0, lambda: st_lbl.config(text="LLM 拆题与讲课内容…")),
-                                on_lecture_progress=on_final,
-                                resume=resume,
-                            )
-                        else:
-                            sm_b = run_correction_scan_pipeline(
-                                input_dir=pipeline_in,
-                                out_dir=batch_out,
-                                config_path=None,
-                                cancel_event=run_cancel,
-                                paused=paused_fn,
-                                on_vlm_page_done=on_vlm,
-                                on_assemble_done=lambda: root.after(0, lambda: st_lbl.config(text="LLM 拆题与教材修正…")),
-                                on_refine_progress=on_final,
-                                resume=resume,
-                            )
+                        sm_b = run_lecture_scan_pipeline(
+                            input_dir=pipeline_in,
+                            out_dir=batch_out,
+                            config_path=None,
+                            cancel_event=run_cancel,
+                            paused=paused_fn,
+                            on_vlm_page_done=on_vlm,
+                            on_assemble_done=lambda: root.after(
+                                0, lambda: st_lbl.config(text="LLM 拆题与讲课内容…")
+                            ),
+                            on_lecture_progress=on_final,
+                            resume=resume,
+                            recursive=not folder_batches,
+                        )
                     finally:
                         if staging:
                             shutil.rmtree(staging, ignore_errors=True)
@@ -849,19 +846,15 @@ def main() -> None:
             od = str(s.get("out_dir") or out)
             last_out[0] = Path(od)
             btn_ref["state"] = tk.NORMAL
-            mode = s.get("mode", "lecture")
-            if mode == "lecture":
-                st_lbl.config(text="完成（教师讲解）", foreground="green")
-                docx = s.get("out_docx") or ""
-                err_paths = s.get("assemble_errors") or []
-                err_note = ""
-                if err_paths:
-                    err_note = "\n部分窗口失败，详情文件:\n" + "\n".join(str(p) for p in err_paths)
-                msg = f"拆题 {s.get('n_questions', 0)} 道\n讲义 Word:\n{docx or '（未生成）'}{err_note}\n\n{od}"
-            else:
-                st_lbl.config(text="完成（题目修正）", foreground="green")
-                xlsx = s.get("out_xlsx") or (s.get("refine") or {}).get("out_xlsx", "")
-                msg = f"拆题 {s.get('n_questions', 0)} 道\n修正 xlsx:\n{xlsx or '（未生成）'}\n\n{od}"
+            st_lbl.config(text="完成（教师讲解）", foreground="green")
+            docx = s.get("out_docx") or ""
+            err_paths = s.get("assemble_errors") or []
+            err_note = ""
+            if err_paths:
+                err_note = "\n部分窗口失败，详情文件:\n" + "\n".join(str(p) for p in err_paths)
+            n_batch = int(s.get("folder_batch_count") or 0)
+            head = f"分批 {n_batch} 组，共拆题 {s.get('n_questions', 0)} 道\n" if n_batch > 1 else f"拆题 {s.get('n_questions', 0)} 道\n"
+            msg = f"{head}讲义 Word:\n{docx or '（未生成）'}{err_note}\n\n{od}"
             _append_t(f"\n==== 完成 ====\n{msg}\n")
             messagebox.showinfo("完成", msg)
             try:
@@ -872,7 +865,118 @@ def main() -> None:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _ask_chat_text(target: Path) -> str | None:
+        """弹窗让用户粘贴微信聊天记录；剪贴板里已是聊天记录时自动填好。"""
+        dlg = tk.Toplevel(root)
+        dlg.title("一键分章 · 粘贴聊天记录")
+        dlg.transient(root)
+        dlg.geometry("760x520")
+        dlg.minsize(560, 360)
+        ttk.Label(
+            dlg,
+            text=(
+                f"目标文件夹：{target}\n"
+                "把微信里框选复制的那段聊天记录粘贴到下面"
+                "（从这批图片的第一条消息，到最后一条章节消息）："
+            ),
+            wraplength=720,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=10, pady=(10, 6))
+        txt = scrolledtext.ScrolledText(
+            dlg,
+            height=18,
+            wrap=tk.WORD,
+            font=_font_mono or _font_main or ("Consolas", 10),
+        )
+        txt.pack(fill=tk.BOTH, expand=True, padx=10)
+        result: list[str | None] = [None]
+
+        def from_clipboard() -> None:
+            try:
+                data = root.clipboard_get()
+            except tk.TclError:
+                messagebox.showwarning("一键分章", "剪贴板里没有文本。", parent=dlg)
+                return
+            txt.delete("1.0", tk.END)
+            txt.insert("1.0", data)
+
+        def ok() -> None:
+            result[0] = txt.get("1.0", tk.END)
+            dlg.destroy()
+
+        def cancel() -> None:
+            dlg.destroy()
+
+        bar = ttk.Frame(dlg)
+        bar.pack(fill=tk.X, padx=10, pady=8)
+        ttk.Button(bar, text="从剪贴板粘贴", command=from_clipboard).pack(side=tk.LEFT)
+        ttk.Button(bar, text="取消", command=cancel).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(bar, text="确定", command=ok).pack(side=tk.RIGHT)
+        txt.bind("<Control-Return>", lambda _e: ok())
+        dlg.protocol("WM_DELETE_WINDOW", cancel)
+        try:
+            clip = root.clipboard_get()
+            if clip and ("微信图片_" in clip or "[图片]" in clip):
+                txt.insert("1.0", clip)
+        except tk.TclError:
+            pass
+        txt.focus_set()
+        dlg.grab_set()
+        root.wait_window(dlg)
+        return result[0]
+
+    def on_split() -> None:
+        """一键分章：选文件夹 → 粘贴聊天记录 → 按章节消息分到子文件夹。"""
+        if is_running[0]:
+            return
+        picked = filedialog.askdirectory(
+            title="选择存放图片的文件夹（章节子文件夹会建在它下面）",
+            mustexist=True,
+        )
+        if not picked:
+            return
+        target = Path(picked)
+        text = _ask_chat_text(target)
+        if text is None:
+            return
+        if not text.strip():
+            messagebox.showwarning("一键分章", "没有粘贴聊天记录。")
+            return
+        try:
+            plan: SplitPlan = plan_split(text, target)
+        except Exception as ex:  # noqa: BLE001
+            messagebox.showerror("一键分章", f"解析失败：{ex}")
+            return
+        if plan.n_images == 0:
+            messagebox.showwarning(
+                "一键分章",
+                "聊天记录里没有解析到「[图片]」，请确认复制的是消息而不是图片本身。",
+            )
+            return
+        if plan.total_found == 0:
+            messagebox.showwarning(
+                "一键分章",
+                "没有在本层找到与聊天记录对应的图片。\n"
+                "请选择图片实际所在的那一层文件夹（分章只扫描该文件夹本层，不递归子目录）。",
+            )
+            return
+        body = "\n".join([f"目标文件夹：{target}", ""] + summary_lines(plan))
+        _append_t("\n==== 一键分章 ====\n" + body + "\n")
+        if not messagebox.askyesno("一键分章 · 确认", body + "\n\n确认按以上方案移动文件？"):
+            return
+        moved, failed = apply_split(plan)
+        msg = f"已移动 {moved} 张"
+        if failed:
+            msg += f"，失败 {len(failed)} 张（文件被占用？）"
+        _append_t(msg + "\n")
+        for pth, err in failed[:5]:
+            _append_t(f"  {pth.name}: {err}\n")
+        messagebox.showinfo("一键分章", msg)
+        work_dir[0] = target
+        _refresh_input_label()
+
     btn_s["command"] = on_run
+    btn_split["command"] = on_split
     btn_ref["command"] = lambda: _reveal_dir(last_out[0]) if last_out[0] else None
 
     def on_toggle_pause() -> None:

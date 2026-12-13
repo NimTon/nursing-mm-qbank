@@ -20,7 +20,7 @@ from mm_qbank.config import (
 def test_package_version() -> None:
     from mm_qbank import __version__
 
-    assert __version__ == "0.1.9"
+    assert __version__ == "0.2.0"
 
 
 def test_project_root_points_to_repo_root() -> None:
@@ -116,4 +116,3 @@ def test_load_config_rereads_yaml(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert load_config(cfg_file)["refine"]["max_workers"] == 1
     cfg_file.write_text("refine:\n  max_workers: 9\n", encoding="utf-8")
     assert load_config(cfg_file)["refine"]["max_workers"] == 9
-

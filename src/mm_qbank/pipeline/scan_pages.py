@@ -5,10 +5,12 @@ import uuid
 from pathlib import Path
 
 
-def list_input_images(input_dir: Path) -> list[Path]:
+def list_input_images(input_dir: Path, *, recursive: bool = True) -> list[Path]:
+    """列出输入目录里的图片。``recursive=False`` 时只看本层，不递归子目录。"""
     exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
     out: list[Path] = []
-    for p in sorted(input_dir.rglob("*")):
+    it = input_dir.rglob("*") if recursive else input_dir.iterdir()
+    for p in sorted(it):
         if p.is_file() and p.suffix.lower() in exts:
             out.append(p)
     return sorted(out)
