@@ -5,18 +5,24 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Any, cast
 
-from mm_qbank.config import load_config, llm_text_settings, resolve_llm_model
+from mm_qbank.config import (
+    llm_text_fallback_settings,
+    llm_text_settings,
+    load_config,
+    resolve_llm_model,
+)
 from mm_qbank.io.docx_out import write_lecture_handout_docx
 from mm_qbank.io.result_row_qa import qa_from_export_row
 from mm_qbank.io.xlsx_out import write_refined_rows_to_xlsx
 from mm_qbank.io.xlsx_lecture import read_result_xlsx, write_lecture_tips_xlsx
 from mm_qbank.llm.client import OpenAICompatClient
+from mm_qbank.llm.failover import RouteState, call_with_failover_timeout
 from mm_qbank.llm.jsonutil import parse_json_object
-from mm_qbank.llm.retry import call_with_retries_timeout
 from mm_qbank.pipeline.vlm_merge import row_aggregate_key
 from mm_qbank.prompts_loader import (
     lecture_content_repair_prompts,
@@ -29,6 +35,41 @@ _log = logging.getLogger(__name__)
 
 _STREAM_BY_TIHAO: tuple[str, ...] = ("题号", "题目类型", "要点", "讲课内容")
 _STREAM_BY_ROW: tuple[str, ...] = ("行号", "题号", "要点", "讲课内容")
+
+
+def _fallback_clients(web_search: bool) -> list[tuple[OpenAICompatClient, str, str]]:
+    fallbacks: list[tuple[OpenAICompatClient, str, str]] = []
+    for number in (1, 2):
+        settings = llm_text_fallback_settings(second=number == 2)
+        api_key = settings["api_key"]
+        model = settings["text_model"]
+        if not api_key or not model:
+            continue
+        base_url = settings["base_url"]
+        headers = None
+        if web_search and "dashscope" in (base_url or "").lower():
+            headers = {"X-DashScope-Enable-Internet-Search": "enable"}
+        client = OpenAICompatClient(api_key=api_key, base_url=base_url, default_headers=headers)
+        name = f"备用 LLM {number} ({model})"
+        fallbacks.append((client, model, name))
+        _log.info("lecture-content 已配置 %s", name)
+    return fallbacks
+
+
+def _chat_json(
+    client: OpenAICompatClient,
+    model: str,
+    system: str,
+    user: str,
+    temperature: float,
+    timeout: float,
+) -> str:
+    return client.chat_text_json(
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        temperature=temperature,
+        timeout=timeout,
+    )
 
 
 def _cap_workers(n_tasks: int, raw: Any) -> int:
@@ -274,6 +315,9 @@ def run_lecture_content_on_refined_rows(
     if web_search and "dashscope" in burl.lower():
         default_headers = {"X-DashScope-Enable-Internet-Search": "enable"}
 
+    fallback_llms = _fallback_clients(web_search)
+    route_state = RouteState()
+
     xout = out_xlsx.resolve() if out_xlsx is not None else None
     if out_docx is not None:
         dout = out_docx.resolve()
@@ -385,42 +429,17 @@ def run_lecture_content_on_refined_rows(
                 web_search=web_search,
             )
 
-            def _call_once(tout: float) -> str:
-                try:
-                    return c.chat_text_json(
-                        model=text_model,
-                        messages=[
-                            {"role": "system", "content": lsys},
-                            {"role": "user", "content": up},
-                        ],
-                        temperature=temp,
-                        timeout=float(tout),
-                    )
-                except Exception:  # noqa: BLE001
-                    return c.chat_text_json(
-                        model=text_model,
-                        messages=[
-                            {"role": "system", "content": lsys},
-                            {"role": "user", "content": up},
-                        ],
-                        temperature=temp,
-                        timeout=None,
-                    )
-
-            content = call_with_retries_timeout(
-                _call_once,
-                tries=3,
+            content = call_with_failover_timeout(
+                partial(_chat_json, c, text_model, lsys, up, temp),
+                label=f"lecture-content batch={bix}/{n_batches}",
                 base_timeout_s=float(timeout),
-                base_sleep_s=1.0,
-                on_retry=lambda att, e, s, nt: _log.warning(
-                    "lecture-content LLM 重试 batch=%s/%s att=%s/3 sleep=%.2fs err=%s: %s",
-                    bix,
-                    n_batches,
-                    att + 1,
-                    s,
-                    type(e).__name__,
-                    e,
-                ),
+                state=route_state,
+                log=_log,
+                primary_name=text_model,
+                fallbacks=[
+                    (partial(_chat_json, client, backup_model, lsys, up, temp), name)
+                    for client, backup_model, name in fallback_llms
+                ],
             )
             try:
                 parsed = _parse_items_json(content)
@@ -438,42 +457,19 @@ def run_lecture_content_on_refined_rows(
                 )
                 sys_p, usr_p = lecture_content_repair_prompts(raw=content)
 
-                def _repair_once(tout: float) -> str:
-                    try:
-                        return c.chat_text_json(
-                            model=text_model,
-                            messages=[
-                                {"role": "system", "content": sys_p},
-                                {"role": "user", "content": usr_p},
-                            ],
-                            temperature=0.0,
-                            timeout=float(tout),
-                        )
-                    except Exception:  # noqa: BLE001
-                        return c.chat_text_json(
-                            model=text_model,
-                            messages=[
-                                {"role": "system", "content": sys_p},
-                                {"role": "user", "content": usr_p},
-                            ],
-                            temperature=0.0,
-                            timeout=None,
-                        )
-
-                repaired = call_with_retries_timeout(
-                    _repair_once,
-                    tries=2,
+                repaired = call_with_failover_timeout(
+                    partial(_chat_json, c, text_model, sys_p, usr_p, 0.0),
+                    label=f"lecture-content JSON 修复 batch={bix}/{n_batches}",
                     base_timeout_s=float(timeout),
-                    base_sleep_s=1.0,
-                    on_retry=lambda att, e, s, nt: _log.warning(
-                        "lecture-content JSON 修复重试 batch=%s/%s att=%s/2 sleep=%.2fs err=%s: %s",
-                        bix,
-                        n_batches,
-                        att + 1,
-                        s,
-                        type(e).__name__,
-                        e,
-                    ),
+                    state=route_state,
+                    primary_tries=1,
+                    fallback_tries=1,
+                    log=_log,
+                    primary_name=text_model,
+                    fallbacks=[
+                        (partial(_chat_json, client, backup_model, sys_p, usr_p, 0.0), name)
+                        for client, backup_model, name in fallback_llms
+                    ],
                 )
                 try:
                     parsed = _parse_items_json(repaired)
@@ -634,6 +630,9 @@ def run_lecture_content_from_xlsx(
     if web_search and "dashscope" in burl.lower():
         default_headers = {"X-DashScope-Enable-Internet-Search": "enable"}
 
+    fallback_llms = _fallback_clients(web_search)
+    route_state_x = RouteState()
+
     src = in_xlsx.resolve()
     if not src.is_file():
         raise FileNotFoundError(f"未找到 xlsx: {src}")
@@ -706,42 +705,17 @@ def run_lecture_content_from_xlsx(
                 web_search=web_search,
             )
 
-            def _call_once(tout: float) -> str:
-                try:
-                    return c.chat_text_json(
-                        model=text_model,
-                        messages=[
-                            {"role": "system", "content": lsys},
-                            {"role": "user", "content": up},
-                        ],
-                        temperature=temp,
-                        timeout=float(tout),
-                    )
-                except Exception:  # noqa: BLE001
-                    return c.chat_text_json(
-                        model=text_model,
-                        messages=[
-                            {"role": "system", "content": lsys},
-                            {"role": "user", "content": up},
-                        ],
-                        temperature=temp,
-                        timeout=None,
-                    )
-
-            content = call_with_retries_timeout(
-                _call_once,
-                tries=3,
+            content = call_with_failover_timeout(
+                partial(_chat_json, c, text_model, lsys, up, temp),
+                label=f"lecture-content(xlsx) batch={bix}/{n_batches}",
                 base_timeout_s=float(timeout),
-                base_sleep_s=1.0,
-                on_retry=lambda att, e, s, nt: _log.warning(
-                    "lecture-content(xlsx) 重试 batch=%s/%s att=%s/3 sleep=%.2fs err=%s: %s",
-                    bix,
-                    n_batches,
-                    att + 1,
-                    s,
-                    type(e).__name__,
-                    e,
-                ),
+                state=route_state_x,
+                log=_log,
+                primary_name=text_model,
+                fallbacks=[
+                    (partial(_chat_json, client, backup_model, lsys, up, temp), name)
+                    for client, backup_model, name in fallback_llms
+                ],
             )
             try:
                 parsed = _parse_items_json(content)

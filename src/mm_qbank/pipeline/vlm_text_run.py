@@ -253,9 +253,8 @@ def run_vlm_text_only(
                     max_long_edge=max_long_edge,
                     deskew=pre_cfg.get("deskew"),
                     tone_mode=str(pre_cfg.get("tone_mode", "shaded")),
-                    rotate_degrees=float(pre_cfg.get("rotate_degrees", 0.0) or 0.0),
-                    auto_exif=bool(pre_cfg.get("auto_exif", True)),
-                    auto_rotate=bool(pre_cfg.get("auto_rotate", False)),
+                    auto_rotate_ocr=pre_cfg.get("auto_rotate_ocr"),
+                    perspective=pre_cfg.get("perspective"),
                 )
                 body = pre_path.read_bytes()
                 ctyp = "image/png"
