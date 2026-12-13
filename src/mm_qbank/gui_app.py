@@ -151,8 +151,13 @@ def _batch_output_slug(batch_src: Path, root: Path) -> str:
         rel = bs.relative_to(rt)
     except ValueError:
         return f"{root_seg}-{_safe_name(bs.name) or 'batch'}"
-    parts = [root_seg] + [_safe_name(p) or "dir" for p in rel.parts]
-    return "-".join(parts) or "batch"
+    # 输出目录已经在输入目录里了，批次名只保留相对路径，避免「根目录名-」前缀重复
+    return "-".join(_safe_name(p) or "dir" for p in rel.parts) or root_seg
+
+
+def _output_dir_for(input_dir: Path, ts: str) -> Path:
+    """本次运行的输出目录：放在输入目录下，不再写到项目的 data/out。"""
+    return input_dir / f"_输出_{ts}"
 
 
 def _folder_batch_display_name(batch_src: Path, root: Path) -> str:
@@ -422,7 +427,7 @@ def main() -> None:
     fr_out.pack(fill=tk.X, padx=8, pady=4)
     lbl_path = ttk.Label(
         fr_out,
-        text="开始后在 data/out/ 下生成时间戳目录",
+        text="开始后在输入目录下生成「_输出_<时间戳>」文件夹",
         wraplength=800,
     )
     lbl_path.pack(anchor=tk.W)
@@ -654,9 +659,12 @@ def main() -> None:
             _append_t("断点续跑：检测到已有中间产物，将跳过已完成阶段\n")
         else:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            src_name = _safe_name(wd.name) if wd.name else "input"
-            out = project_root() / "data" / "out" / f"lecture_gui_{ts}_{src_name}"
-            out.mkdir(parents=True, exist_ok=True)
+            out = _output_dir_for(wd, ts)
+            try:
+                out.mkdir(parents=True, exist_ok=True)
+            except OSError as ex:
+                messagebox.showerror("无法创建输出目录", f"{out}\n{ex}")
+                return
         last_out[0] = out
         lbl_path.config(text=f"本次输出: {out.resolve()}", foreground="black")
         mode_label = "教师讲解"

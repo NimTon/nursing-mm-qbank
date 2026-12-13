@@ -20,7 +20,7 @@ from mm_qbank.config import (
 def test_package_version() -> None:
     from mm_qbank import __version__
 
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.2.1"
 
 
 def test_project_root_points_to_repo_root() -> None:

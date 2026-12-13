@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nursing-mm-qbank"
-version = "0.2.0"
+version = "0.2.1"
 description = "护理题库：教师讲解 / 题目修正（scan→assemble→终步 LLM）；mm-qbank / mm-qbank-gui"
 requires-python = ">=3.10"
 dependencies = [
