@@ -69,16 +69,48 @@ def llm_fallback_settings() -> dict[str, str | None]:
     }
 
 
-def vlm_fallback_settings() -> dict[str, str | None]:
-    """逐页识别失败时使用的可选备用多模态 VLM。"""
-    b = (os.getenv("VLM_FALLBACK_BASE_URL") or "").strip()
-    k = (os.getenv("VLM_FALLBACK_API_KEY") or "").strip()
-    m = (os.getenv("VLM_FALLBACK_MODEL") or "").strip()
+def llm_text_fallback_settings(*, second: bool = False) -> dict[str, str | None]:
+    """读取纯文本备用 LLM，第一套兼容旧的 ``ASSEMBLE_FALLBACK_*``。"""
+    prefixes = ("LLM_FALLBACK_2",) if second else ("LLM_FALLBACK", "ASSEMBLE_FALLBACK")
+    for prefix in prefixes:
+        k = (os.getenv(f"{prefix}_API_KEY") or "").strip()
+        m = (os.getenv(f"{prefix}_MODEL") or "").strip()
+        if k and m:
+            b = (os.getenv(f"{prefix}_BASE_URL") or "").strip()
+            return {"api_key": k, "base_url": b or None, "text_model": m}
+    return {"api_key": None, "base_url": None, "text_model": None}
+
+
+def vlm_fallback_settings(*, second: bool = False) -> dict[str, str | None]:
+    """读取逐页识别使用的备用多模态 VLM。"""
+    prefix = "VLM_FALLBACK_2" if second else "VLM_FALLBACK"
+    b = (os.getenv(f"{prefix}_BASE_URL") or "").strip()
+    k = (os.getenv(f"{prefix}_API_KEY") or "").strip()
+    m = (os.getenv(f"{prefix}_MODEL") or "").strip()
     return {
         "api_key": k or None,
         "base_url": b or None,
         "mm_model": m or None,
     }
+
+
+def _env_choice(name: str, default: str) -> str:
+    v = (os.getenv(name) or "").strip().lower()
+    return v or default
+
+
+def llm_reasoning_effort() -> str:
+    """
+    纯文本调用的思考档位：``LLM_REASONING_EFFORT``，默认 ``max``。
+
+    取值 ``off``/``none``/``0`` 表示不传该参数（关闭思考档位控制）。
+    """
+    return _env_choice("LLM_REASONING_EFFORT", "max")
+
+
+def vlm_reasoning_effort() -> str:
+    """多模态调用的思考档位：``VLM_REASONING_EFFORT``，默认 ``max``。"""
+    return _env_choice("VLM_REASONING_EFFORT", "max")
 
 
 def _yaml_model(cfg: dict[str, Any], *paths: tuple[str, ...]) -> str:

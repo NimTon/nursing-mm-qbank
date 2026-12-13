@@ -3,14 +3,45 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import uuid
 from typing import Any
 
 from openai import OpenAI
+
+from mm_qbank import __version__
 
 # 兼容网关（如 DashScope）对单张 image_url data-uri 的字节上限；略留余量避免等于边界仍被拒
 _DATA_URI_ITEM_MAX_BYTES = 20971520
 # 按 UTF-8 计量的整条 ``data:{mime};base64,...`` 长度上限（网关常见为 20MiB）
 _DATA_URI_SAFE_OCTETS = _DATA_URI_ITEM_MAX_BYTES - 8192
+
+# 表示“不要传 reasoning_effort”的取值
+_EFFORT_OFF = {"", "off", "none", "0", "false"}
+
+# 仅这些状态码 + 文案才认定“网关不认识这个参数”，从而降级重试；
+# 429/超时/5xx 一律直接抛出，交给上层切备用模型（避免无谓重试放大额度消耗）。
+_UNSUPPORTED_STATUS = (400, 422)
+
+
+def _is_unsupported_param_error(e: BaseException, names: list[str]) -> bool:
+    if getattr(e, "status_code", None) not in _UNSUPPORTED_STATUS:
+        return False
+    msg = (str(e) or "").lower()
+    if any(n.lower() in msg for n in names):
+        return True
+    return any(
+        h in msg for h in ("unsupported", "unknown parameter", "unrecognized", "not supported", "extra fields")
+    )
+
+
+def _default_effort(kind: str) -> str:
+    """按 .env 读取思考档位；取不到时退回 max（'' 表示不传该参数）。"""
+    try:
+        from mm_qbank.config import llm_reasoning_effort, vlm_reasoning_effort
+
+        return vlm_reasoning_effort() if kind == "vision" else llm_reasoning_effort()
+    except Exception:  # noqa: BLE001
+        return "max"
 
 
 def _estimate_data_uri_octets(image_bytes: bytes, content_type: str) -> int:
@@ -85,9 +116,44 @@ class OpenAICompatClient:
         if not api_key:
             raise ValueError("缺少 API 密钥：多模态使用 VLM_API_KEY，纯文本使用 LLM_API_KEY（见 .env.example）")
         kw: dict[str, Any] = {"api_key": api_key, "base_url": base_url, "timeout": timeout}
-        if default_headers:
-            kw["default_headers"] = default_headers
+        headers = dict(default_headers or {})
+        # OpenCode Go 网关要求带 ``x-opencode-session`` 会话头才能路由；
+        # 每个客户端实例（≈ 每次流水线运行/阶段）生成一个稳定会话 ID。
+        if base_url and "opencode.ai" in base_url.lower():
+            headers.setdefault("x-opencode-session", uuid.uuid4().hex)
+            headers.setdefault("User-Agent", f"nursing-mm-qbank/{__version__}")
+        if headers:
+            kw["default_headers"] = headers
         self._client = OpenAI(**kw)
+
+    @staticmethod
+    def _effort_kwargs(effort: str | None, kind: str) -> dict[str, Any]:
+        value = effort if effort is not None else _default_effort(kind)
+        value = (value or "").strip()
+        if value.lower() in _EFFORT_OFF:
+            return {}
+        return {"reasoning_effort": value}
+
+    def _create(self, base: dict[str, Any], optional: list[tuple[str, Any]]) -> Any:
+        """
+        带可选参数降级：先带全部可选参数请求，若网关明确报“参数不支持”，
+        逐个去掉该参数重试；其它错误（429/超时/5xx）直接抛出。
+        """
+        params = list(optional)
+        while True:
+            kwargs = {**base, **dict(params)}
+            try:
+                return self._client.chat.completions.create(**kwargs)
+            except Exception as e:  # noqa: BLE001
+                names = [k for k, _ in params]
+                if not params or not _is_unsupported_param_error(e, names):
+                    raise
+                msg = (str(e) or "").lower()
+                hit = next((k for k in names if k.lower() in msg), None)
+                if hit is None:
+                    params.pop()
+                else:
+                    params = [(k, v) for k, v in params if k != hit]
 
     def chat_text_json(
         self,
@@ -97,6 +163,7 @@ class OpenAICompatClient:
         temperature: float = 0.2,
         max_tokens: int | None = None,
         timeout: float | None = None,
+        reasoning_effort: str | None = None,
     ) -> str:
         kwargs: dict[str, Any] = {
             "model": model,
@@ -107,11 +174,13 @@ class OpenAICompatClient:
             kwargs["max_tokens"] = int(max_tokens)
         if timeout is not None:
             kwargs["timeout"] = timeout
-        try:
-            kwargs2 = {**kwargs, "response_format": {"type": "json_object"}}
-            resp = self._client.chat.completions.create(**kwargs2)
-        except (TypeError, Exception):
-            resp = self._client.chat.completions.create(**kwargs)
+        resp = self._create(
+            kwargs,
+            [
+                ("response_format", {"type": "json_object"}),
+                *self._effort_kwargs(reasoning_effort, "text").items(),
+            ],
+        )
         choice = resp.choices[0].message
         return (choice.content or "").strip()
 
@@ -123,6 +192,7 @@ class OpenAICompatClient:
         temperature: float = 0.0,
         max_tokens: int = 64,
         timeout: float | None = 45.0,
+        reasoning_effort: str | None = None,
     ) -> str:
         """纯文本补全，不要求 JSON；用于配置自检等。"""
         kwargs: dict[str, Any] = {
@@ -133,7 +203,7 @@ class OpenAICompatClient:
         }
         if timeout is not None:
             kwargs["timeout"] = timeout
-        resp = self._client.chat.completions.create(**kwargs)
+        resp = self._create(kwargs, list(self._effort_kwargs(reasoning_effort, "text").items()))
         choice = resp.choices[0].message
         return (choice.content or "").strip()
 
@@ -148,6 +218,7 @@ class OpenAICompatClient:
         temperature: float = 0.1,
         timeout: float = 300.0,
         response_format_json: bool = False,
+        reasoning_effort: str | None = None,
     ) -> str:
         """
         多模态：单张图片 + 文本。使用 ``data:`` URL 编码，便于 OpenAI 兼容类网关。
@@ -178,13 +249,9 @@ class OpenAICompatClient:
             "temperature": temperature,
             "timeout": timeout,
         }
+        optional = list(self._effort_kwargs(reasoning_effort, "vision").items())
         if response_format_json:
-            try:
-                kwargs2 = {**kwargs, "response_format": {"type": "json_object"}}
-                resp = self._client.chat.completions.create(**kwargs2)
-            except (TypeError, Exception):
-                resp = self._client.chat.completions.create(**kwargs)
-        else:
-            resp = self._client.chat.completions.create(**kwargs)
+            optional.insert(0, ("response_format", {"type": "json_object"}))
+        resp = self._create(kwargs, optional)
         choice = resp.choices[0].message
         return (choice.content or "").strip()

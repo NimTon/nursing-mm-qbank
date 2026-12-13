@@ -26,6 +26,43 @@ def _is_timeout_exc(e: BaseException) -> bool:
     return "timed out" in msg or "timeout" in msg
 
 
+# 额度/计费/鉴权类错误：再怎么重试也不会成功，应立刻改用备用模型
+_FAILOVER_HINTS = (
+    "usage limit",
+    "usagelimit",
+    "quota",
+    "insufficient_quota",
+    "monthly",
+    "billing",
+    "exceeded your current",
+    "out of credits",
+    "extra usage",
+    "go plus",
+    "credit balance",
+    "no available channel",
+    "余额",
+    "额度",
+)
+
+
+def is_failover_error(e: BaseException) -> bool:
+    """
+    判断是否属于「重试无意义、应直接切备用模型」的错误。
+
+    覆盖：额度/套餐用尽（如 OpenCode Go 的 ``GoUsageLimitError``）、429 限流、
+    401/402/403 鉴权或余额问题、以及“模型不存在”这类配置错误。
+    """
+    msg = (str(e) or "").lower()
+    if any(h in msg for h in _FAILOVER_HINTS):
+        return True
+    code = getattr(e, "status_code", None)
+    if code in (401, 402, 403, 429):
+        return True
+    if code == 404 and "model" in msg:
+        return True
+    return "429" in msg or "rate limit" in msg
+
+
 def _is_retryable_exc(e: BaseException) -> bool:
     if isinstance(e, (APIConnectionError, APITimeoutError, RateLimitError)):
         return True
@@ -68,19 +105,22 @@ def call_with_retries(
     base_sleep_s: float = 1.0,
     max_sleep_s: float = 8.0,
     on_retry: Callable[[int, BaseException, float], Any] | None = None,
+    fatal_check: Callable[[BaseException], bool] | None = None,
 ) -> T:
     """
     对网络/HTTP 类失败进行最多 tries 次重试（指数退避 + 抖动）。
     - tries: 总尝试次数（包含第一次）
     - on_retry: 当将要重试时回调 (attempt_idx 从 1 开始, exc, sleep_s)
+    - fatal_check: 返回 True 的错误不再重试，直接抛出（默认：额度/限流/鉴权类错误）
     """
+    check = fatal_check or is_failover_error
     if tries < 1:
         tries = 1
     for attempt in range(1, tries + 1):
         try:
             return fn()
         except Exception as e:  # noqa: BLE001
-            if attempt >= tries or (not _is_retryable_exc(e)):
+            if attempt >= tries or (not _is_retryable_exc(e)) or check(e):
                 raise
             # exponential backoff with jitter
             sleep_s = min(max_sleep_s, base_sleep_s * (2 ** (attempt - 1)))
@@ -100,15 +140,18 @@ def call_with_retries_timeout(
     base_sleep_s: float = 1.0,
     max_sleep_s: float = 8.0,
     on_retry: Callable[[int, BaseException, float, float], Any] | None = None,
+    fatal_check: Callable[[BaseException], bool] | None = None,
 ) -> T:
     """
     带 timeout 递增的重试：
     - 第 1 次使用 base_timeout_s
     - 若第 1 次异常为 timeout，则第 2 次开始使用 2*base_timeout_s（满足“timeout 则第二次等待两倍”）
     - 其余网络/HTTP 可重试错误仍按指数退避重试
+    - fatal_check: 返回 True 的错误不再重试，直接抛出（默认：额度/限流/鉴权类错误）
 
     on_retry 回调参数: (attempt_idx, exc, sleep_s, next_timeout_s)
     """
+    check = fatal_check or is_failover_error
     if tries < 1:
         tries = 1
     timeout_s = float(base_timeout_s)
@@ -118,7 +161,7 @@ def call_with_retries_timeout(
         try:
             return fn(timeout_s)
         except Exception as e:  # noqa: BLE001
-            if attempt >= tries or (not _is_retryable_exc(e)):
+            if attempt >= tries or (not _is_retryable_exc(e)) or check(e):
                 raise
             # 如果发生 timeout：下一次开始用 2x timeout_seconds（只要求第二次变 2x，这里保持 2x 直到结束）
             if _is_timeout_exc(e):
