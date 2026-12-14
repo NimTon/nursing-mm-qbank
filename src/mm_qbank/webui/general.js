@@ -12,29 +12,13 @@
     #split-review p { padding: 12px var(--pad) 22px; font-size:14px; line-height:1.65; white-space:pre-line; overflow-wrap:anywhere; }
     #split-review footer { justify-content:flex-end; }
     #split-review .danger { background:#9a3829; color:white; border-color:#9a3829; }
-    html.night { color-scheme:dark; --canvas:#131c19; --paper:#1d2925; --ink:#eff6ed; --muted:#b2c2b9; --line:#40534b; --rule:#32463c; --accent-ink:#aed693; --tint:#2a4233; --forest:#172e25; --forest-deep:#15271f; }
-    .night :is(.app-shell,.topbar,.journal,.sheet,#go-quota,.quota-toggle,.quota-toggle:hover,.journal-scroll,.journal-head,.journal th,.split-foot,.selection,.local-note,.folder-art,.prefs-aside) { background-color:var(--paper) !important; color:var(--ink); border-color:var(--rule); }
-    .night :is(.choose,.bare,.dismiss,.icon-btn,.split-guide,.destination,.journal-actions button,.journal-filters button,.quota-label,.quota-toggle,.quota-identity,.quota-detail p,.quota-label b,.window-btn,.state-mark,.state-mark.done,.form-switch,.source-actions button,.key-control .replace-key,.pref-help,.prefs-route li b,.order-tools button,.log-actions button,#settings-nav button) { color:var(--muted); border-color:var(--line); }
-    .night :is(.choose,.source-actions button,.dismiss,.icon-btn,.dlg-btn:not(.primary),.quota-sample,.journal-filters,.log-details pre,.app-shell .journal-scroll thead th,.log-actions button,.sheet .prefs-card,.sheet .config,.sheet .go-credentials,.sheet .prefs-preview figure,.sheet .prefs-preview figcaption,#settings-quota,#split-choose) { background-color:#24332e !important; color:var(--ink); border-color:var(--line); }
-    .night .sheet :is(input:not([type=checkbox],[type=range]),select,textarea,.key-preview,.preview,.model-card,.effort-map,.discover-name,.discovered-item) { background-color:#15231e !important; border-color:#4d6358; color:var(--ink); }
-    .night :is(.dlg-btn.primary,.journal-filters button[aria-pressed=true],.journal tr.latest td,.batch-list li.active-batch,.prefs-route li em,.bare:hover,#settings-nav button[aria-selected=true],#settings-nav button:hover,.window-btn:not([data-win=close]):hover,.discovered-item:hover) { background-color:#37593e !important; color:#ecffdf; border-color:#648665; }
-    .night #split-feedback,.night .journal tr[data-level=WARNING] td,.night .quota-low b { color:#ffcd86; }
-    .night .journal tr[data-level=WARNING] td { background:#403425 !important; }
-    .night .journal tr[data-level=ERROR] td { background:#422b29 !important; color:#ffbaaa; }
-    .night :is(.journal .log-status svg,.journal .log-status) { color:inherit; }
-    .night .journal tr[data-level=SUCCESS] .log-status,.night .quota-info button,.night .split-head h2 .mi { color:#a5d98a; }
-    .night .sheet .bare:not(.replace-key)[data-action=clear-key],.night .sheet #go-clear {color:#ffa794;}
-    .night .sheet button:disabled { opacity:.55; }
   `;
   document.head.append(style);
-  const system = matchMedia('(prefers-color-scheme: dark)');
   const batch = document.querySelector('.batch-setting input');
   let options, deferredBatch;
   function theme() {
-    const choice = options?.['general.theme'];
-    document.documentElement.classList.toggle('night', choice === 'dark' || (choice === 'system' && system.matches));
+    window.qbankTheme?.apply(options?.['general.theme']);
   }
-  system.addEventListener('change',theme);
   function select(data) {
     desk.state.folder = data.name;
     desk.state.selection = {...data,total:data.images};

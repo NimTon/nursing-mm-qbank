@@ -51,7 +51,7 @@ SCHEMA = flat({
     'storage': dict(folder='',name='_输出_{date}_{time}',scan=True,assemble=True,keep_invalid=True,resume=True,
                     docx=True,xlsx=False,csv=False,txt=False),
 })
-CHOICES = {'general.theme':('forest','dark','system'), 'split.rule':('text','number'), 'split.mode':('copy','move'),
+CHOICES = {'general.theme':('forest','dark','dracula','win11','win11-dark','nord','system'), 'split.rule':('text','number'), 'split.mode':('copy','move'),
            'split.unsorted':('group','keep'), 'preprocess.tone_mode':('raw','shaded'),
            'lecture_scan.vlm.on_error':('stop','skip'), 'word.paper':('A4','A5'), 'logs.level':('INFO','WARNING','ERROR')}
 LIMITS = {'max_workers':(1,128),'temperature':(0,2),'timeout_seconds':(1,86400),'supplement_pages':(1,50),

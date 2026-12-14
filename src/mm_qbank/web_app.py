@@ -20,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import webview
 
@@ -43,6 +44,32 @@ from mm_qbank.runner import (
 ROOT = Path(__file__).resolve().parent.parent.parent
 PAGE = ROOT / "docs" / "gui-prototype.html"
 ASSETS = Path(__file__).with_name("webui")
+
+# 首帧窗口底色与页面色板保持一致，避免深色主题启动时闪白。
+THEME_CANVAS = {
+    'forest': '#f0f1ea', 'dark': '#131c19', 'dracula': '#21222c',
+    'win11': '#f3f3f3', 'win11-dark': '#1f1f1f', 'nord': '#2e3440',
+}
+
+
+def system_dark() -> bool:
+    """Windows 应用是否为深色主题；读取失败或非 Windows 时按浅色处理。"""
+    if sys.platform != 'win32':
+        return False
+    try:
+        import winreg
+        key = r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            return winreg.QueryValueEx(handle, 'AppsUseLightTheme')[0] == 0
+    except (OSError, ValueError, ImportError):
+        return False
+
+
+def theme_canvas(theme: str) -> str:
+    """把主题名换成窗口底色；system 跟随 Windows 深浅色。"""
+    if theme == 'system':
+        theme = 'dark' if system_dark() else 'forest'
+    return THEME_CANVAS.get(theme, THEME_CANVAS['forest'])
 
 # 无边框窗口：拖动交给页面里的 .drag-strip，只有直接点在它上面才移动窗口
 webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
@@ -85,6 +112,10 @@ class Bridge:
         self._general = General(self._options, base_dir=self._settings.path.parent)
 
     # ── 窗口 ────────────────────────────────────────────────
+
+    def theme_choice(self) -> str:
+        """已保存的界面主题，用于窗口首帧底色和页面初始色板。"""
+        return str(self._options.get('general.theme') or 'forest')
 
     def _bind(self, window: webview.Window) -> None:
         self._window = window
@@ -466,9 +497,12 @@ def main() -> int:
 
     icon = prepare_app_icon()
     width, height = fit_to_screen()
+    theme = bridge.theme_choice()
+    # pywebview 会把 file 地址里的 ? 转义成路径的一部分，主题只能走 hash。
+    url = page.as_uri() + ("#demo" if args.demo else f"#desktop&theme={quote(theme)}")
     window = webview.create_window(
         title="护理题库 · 图片转讲义",
-        url=page.as_uri() + ("#demo" if args.demo else "#desktop"),
+        url=url,
         width=width,
         height=height,
         min_size=(960, 620),
@@ -480,7 +514,7 @@ def main() -> int:
         zoomable=False,
         confirm_close=False,
         js_api=bridge,
-        background_color="#f0f1ea",
+        background_color=theme_canvas(theme),
     )
     if window is not None:
         bridge._bind(window)

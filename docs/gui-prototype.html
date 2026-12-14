@@ -5,8 +5,37 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>护理题库 · 图片处理原型</title>
-  <script>if (location.hash === '#desktop') document.documentElement.classList.add('desktop', 'connecting');</script>
+  <script>
+    /* 主题控制：data-theme 选中色板，.themed 启用表面覆盖层。
+       桌面端把模式和主题一起写进 hash（#desktop&theme=dracula），
+       浏览器里也可以用 ?theme= 预览；system 跟随系统深浅色。 */
+    (() => {
+      const [mode, ...rest] = location.hash.replace(/^#/, '').split('&');
+      window.qbankMode = mode;
+      if (mode === 'desktop') document.documentElement.classList.add('desktop', 'connecting');
+      const media = matchMedia('(prefers-color-scheme: dark)');
+      const known = new Set(['forest','dark','dracula','win11','win11-dark','nord']);
+      const root = document.documentElement;
+      let choice = 'forest';
+      const resolved = id => id === 'system' ? (media.matches ? 'dark' : 'forest') : known.has(id) ? id : 'forest';
+      const paint = id => {
+        const theme = resolved(id);
+        root.dataset.theme = theme;
+        root.classList.toggle('themed', theme !== 'forest');
+      };
+      media.addEventListener('change', () => { if (choice === 'system') paint(choice); });
+      window.qbankTheme = {
+        get current() { return choice; },
+        apply(id) { choice = typeof id === 'string' && id ? id : 'forest'; paint(choice); },
+        preview(id) { paint(id); },
+        restore() { paint(choice); }
+      };
+      const fromHash = new URLSearchParams(rest.join('&')).get('theme');
+      window.qbankTheme.apply(fromHash || new URLSearchParams(location.search).get('theme') || 'forest');
+    })();
+  </script>
   <style>
+    /* 基础色板：森林绿（浅色默认）。其余主题只覆盖下面这些变量。 */
     :root {
       --canvas: #f0f1ea;
       --paper: #fcfcf8;
@@ -21,8 +50,105 @@
       --accent-ink: #355c3d;
       --tint: #eaf1dd;
       --radius: 15px;
+      /* 语义表面：深色与彩色主题靠 .themed 覆盖层换肤，浅色默认值与原设计一致。 */
+      --panel: #f4f6ec;
+      --field: #ffffff;
+      --field-line: #c9d1c1;
+      --accent-soft: #e6eddf;
+      --accent-soft-ink: #1e2a23;
+      --accent-line: #648665;
+      --warn: #855521;
+      --warn-bg: #fdf1e0;
+      --err: #a23a27;
+      --err-bg: #fbeceb;
+      --ok: #527350;
+      --danger: #a33e21;
+      --focus: #6e9974;
+      --switch-on: #48744d;
+      /* 运行面板（深色卡片）前景色，主题可单独覆盖。 */
+      --hero-ink: #f7f8ec;
+      --hero-ink-soft: #e2e9db;
+      --hero-live: #d4e4ca;
+      --hero-meta: #c4d3c6;
+      --hero-dt: #b5c6b9;
+      --hero-label: #b9c9bb;
+      --hero-count: #d8e3d6;
+      --hero-line: #405348;
+      --hero-edge: #607364;
+      --hero-track: #465b4c;
+      --hero-halo: #354b3b;
+      --hero-sep: #687c6d;
+      --hero-dim: #9ba99c;
+      --hero-dim-edge: #405447;
+      --hero-accent-ink: #1a3420;
       --sans: Inter, "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
       --mono: "IBM Plex Mono", Consolas, ui-monospace, monospace;
+    }
+
+    /* ── 主题色板 ────────────────────────────────────────────────────────
+       森林绿是默认值（不加载 .themed 覆盖层）；以下主题同时切换基础色、
+       .themed 覆盖层用的语义色，以及运行面板的 --hero-* 前景色。 */
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --canvas: #131c19; --paper: #1d2925; --ink: #eff6ed; --muted: #b2c2b9; --line: #40534b; --rule: #32463c;
+      --forest: #172e25; --forest-deep: #15271f; --on-forest: #f4f7ee; --moss: #c5e892; --accent-ink: #aed693; --tint: #2a4233;
+      --panel: #24332e; --field: #15231e; --field-line: #4d6358;
+      --accent-soft: #37593e; --accent-soft-ink: #ecffdf; --accent-line: #648665;
+      --warn: #ffcd86; --warn-bg: #403425; --err: #ffbaaa; --err-bg: #422b29; --ok: #a5d98a; --danger: #ffa794;
+      --switch-on: #648665;
+      --hero-ink: #f7f8ec; --hero-ink-soft: #e2e9db; --hero-live: #d4e4ca; --hero-meta: #c4d3c6; --hero-dt: #b5c6b9;
+      --hero-label: #b9c9bb; --hero-count: #d8e3d6; --hero-line: #405348; --hero-edge: #607364; --hero-track: #465b4c;
+      --hero-halo: #354b3b; --hero-sep: #687c6d; --hero-dim: #9ba99c; --hero-dim-edge: #405447; --hero-accent-ink: #1a3420;
+    }
+    html[data-theme="dracula"] {
+      color-scheme: dark;
+      --canvas: #21222c; --paper: #282a36; --ink: #f8f8f2; --muted: #b7bad2; --line: #44475a; --rule: #3b3e4f;
+      --forest: #191a21; --forest-deep: #141519; --on-forest: #f8f8f2; --moss: #bd93f9; --accent-ink: #cba6ff; --tint: #3a3050;
+      --panel: #30323f; --field: #1e1f28; --field-line: #52566e;
+      --accent-soft: #4a3a6b; --accent-soft-ink: #f3e9ff; --accent-line: #7d5fb8;
+      --warn: #ffb86c; --warn-bg: #3e3324; --err: #ff7b8a; --err-bg: #432630; --ok: #50fa7b; --danger: #ff8fa3; --focus: #bd93f9;
+      --switch-on: #a97be0;
+      --hero-ink: #f8f8f2; --hero-ink-soft: #e7e7ef; --hero-live: #cbcde3; --hero-meta: #b4b7d0; --hero-dt: #b8bbd4;
+      --hero-label: #aaadc7; --hero-count: #d9dbec; --hero-line: #3a3c4d; --hero-edge: #535772; --hero-track: #3b3d4f;
+      --hero-halo: #3e4159; --hero-sep: #5b5f7c; --hero-dim: #9397b5; --hero-dim-edge: #3f4255; --hero-accent-ink: #282a36;
+    }
+    html[data-theme="win11"] {
+      color-scheme: light;
+      --radius: 10px;
+      --canvas: #f3f3f3; --paper: #ffffff; --ink: #1a1a1a; --muted: #5c5c5c; --line: #e5e5e5; --rule: #ededed;
+      --forest: #0f6cbd; --forest-deep: #0c59a0; --on-forest: #ffffff; --moss: #60cdff; --accent-ink: #0f6cbd; --tint: #e5f1fc;
+      --panel: #fafafa; --field: #ffffff; --field-line: #d6d6d6;
+      --accent-soft: #cce4f7; --accent-soft-ink: #0b3e6b; --accent-line: #9bc7e8;
+      --warn: #9d5d00; --warn-bg: #fff4ce; --err: #c42b1c; --err-bg: #fde7e9; --ok: #0f7b0f; --danger: #c42b1c; --focus: #0f6cbd;
+      --switch-on: #0f6cbd;
+      --hero-ink: #ffffff; --hero-ink-soft: #eaf3fb; --hero-live: #d5e7f6; --hero-meta: #c6dcf0; --hero-dt: #cbdef2;
+      --hero-label: #c2d8ee; --hero-count: #e1eef9; --hero-line: #2c79c4; --hero-edge: #4c93d3; --hero-track: #1d63b0;
+      --hero-halo: #2a6fb8; --hero-sep: #6fa6da; --hero-dim: #b8d0e7; --hero-dim-edge: #2e74be; --hero-accent-ink: #0b2f4d;
+    }
+    html[data-theme="win11-dark"] {
+      color-scheme: dark;
+      --radius: 10px;
+      --canvas: #1f1f1f; --paper: #2b2b2b; --ink: #ffffff; --muted: #a6a6a6; --line: #3a3a3a; --rule: #333333;
+      --forest: #12354f; --forest-deep: #0e2a40; --on-forest: #ffffff; --moss: #60cdff; --accent-ink: #60cdff; --tint: #24333b;
+      --panel: #333333; --field: #1f1f1f; --field-line: #4a4a4a;
+      --accent-soft: #2e4756; --accent-soft-ink: #c7e7ff; --accent-line: #3e6b85;
+      --warn: #fce100; --warn-bg: #3a3410; --err: #ff99a4; --err-bg: #442a2e; --ok: #6ccb5f; --danger: #ff99a4; --focus: #60cdff;
+      --switch-on: #3a9bd9;
+      --hero-ink: #ffffff; --hero-ink-soft: #e6f0f7; --hero-live: #c8dceb; --hero-meta: #b7cddd; --hero-dt: #bfd4e3;
+      --hero-label: #b4c9da; --hero-count: #d5e5f1; --hero-line: #24506c; --hero-edge: #3d7094; --hero-track: #173a53;
+      --hero-halo: #1d4864; --hero-sep: #5f8fae; --hero-dim: #a9c1d2; --hero-dim-edge: #25506c; --hero-accent-ink: #0b2f4d;
+    }
+    html[data-theme="nord"] {
+      color-scheme: dark;
+      --canvas: #2e3440; --paper: #3b4252; --ink: #eceff4; --muted: #b8c0d0; --line: #4c566a; --rule: #434c5e;
+      --forest: #272c36; --forest-deep: #222730; --on-forest: #eceff4; --moss: #88c0d0; --accent-ink: #8fbcbb; --tint: #3a4a5c;
+      --panel: #434c5e; --field: #2e3440; --field-line: #5e6b85;
+      --accent-soft: #42566f; --accent-soft-ink: #e5f4ff; --accent-line: #6e8cb0;
+      --warn: #ebcb8b; --warn-bg: #4a4232; --err: #bf616a; --err-bg: #4b3238; --ok: #a3be8c; --danger: #d08770; --focus: #88c0d0;
+      --switch-on: #5e81ac;
+      --hero-ink: #eceff4; --hero-ink-soft: #dfe4ec; --hero-live: #c5ccda; --hero-meta: #b2bbcc; --hero-dt: #b6bfd0;
+      --hero-label: #aeb8ca; --hero-count: #d6dce7; --hero-line: #3c4353; --hero-edge: #535d73; --hero-track: #3c4454;
+      --hero-halo: #3f4859; --hero-sep: #5b6a80; --hero-dim: #9aa5b8; --hero-dim-edge: #404a5c; --hero-accent-ink: #22272f;
     }
 
     * { box-sizing: border-box; }
@@ -36,7 +162,7 @@
     }
     h1, h2, p, ol, dl, dd { margin: 0; }
     button { font: inherit; }
-    button:focus-visible { outline: 3px solid #6e9974; outline-offset: 4px; }
+    button:focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
     h2 { font-size: 20px; line-height: 1.3; font-weight: 650; }
     .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
     .sr-only {
@@ -128,7 +254,7 @@
     .active-batch .chapter, .active-batch .batch-num { color: #2d5034; font-weight: 700; }
     .state-mark { display: inline-grid; place-items: center; width: 15px; height: 15px; }
     .check-mark { width: 9px; height: 5px; border: solid currentColor; border-width: 0 0 1.6px 1.6px; transform: translateY(-1px) rotate(-45deg); }
-    .state-mark.done { color: #527350; }
+    .state-mark.done { color: var(--ok); }
     .state-mark.waiting::after { content: ""; width: 6px; height: 6px; border-radius: 50%; border: 1px solid #a1aa9b; }
     .sound-bars {
       width: 12px; height: 12px; color: #456e3d;
@@ -144,23 +270,23 @@
     }
     .progress { padding: 22px clamp(22px, 2.45vw, 36px) 21px; flex: 1; display: flex; flex-direction: column; }
     .progress-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-    .live { display: inline-flex; align-items: center; gap: 8px; color: #d4e4ca; font-size: 13px; }
-    .live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--moss); box-shadow: 0 0 0 3px #354b3b; }
+      .live { display: inline-flex; align-items: center; gap: 8px; color: var(--hero-live); font-size: 13px; }
+      .live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--moss); box-shadow: 0 0 0 3px var(--hero-halo); }
     .readout { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-block: 17px 19px; }
     .percentage {
-      color: #f7f8ec; font-family: Inter, "Bahnschrift", "Segoe UI", Arial, sans-serif;
+      color: var(--hero-ink); font-family: Inter, "Bahnschrift", "Segoe UI", Arial, sans-serif;
       font-size: clamp(76px, 6.8vw, 103px); font-weight: 570; line-height: .98; letter-spacing: -.065em;
       font-variant-numeric: tabular-nums; white-space: nowrap;
     }
-    .percentage small { margin-left: 4px; font-size: .39em; font-weight: 450; letter-spacing: -.035em; color: #c4d3c6; }
+      .percentage small { margin-left: 4px; font-size: .39em; font-weight: 450; letter-spacing: -.035em; color: var(--hero-meta); }
     .current { text-align: right; }
-    .current dt { display: flex; justify-content: flex-end; align-items: baseline; gap: 8px; color: #b5c6b9; font-size: 12px; }
+      .current dt { display: flex; justify-content: flex-end; align-items: baseline; gap: 8px; color: var(--hero-dt); font-size: 12px; }
     .current .fraction { color: var(--moss); font-size: 15px; }
     .current dd { margin-top: 2px; font-size: clamp(18px, 1.65vw, 25px); font-weight: 560; }
     .meter { display: flex; gap: 6px; padding-block: 1px; }
     .meter span {
       --filled: 0%; flex: 1; height: 22px;
-      background: linear-gradient(90deg, var(--moss) var(--filled), #465b4c var(--filled));
+      background: linear-gradient(90deg, var(--moss) var(--filled), var(--hero-track) var(--filled));
       mask: linear-gradient(90deg, #000 calc(100% - 2px), transparent 0) 0 0 / 12.5% 100% repeat-x;
       -webkit-mask: linear-gradient(90deg, #000 calc(100% - 2px), transparent 0) 0 0 / 12.5% 100% repeat-x;
     }
@@ -168,21 +294,21 @@
     .meter .partial { --filled: 75%; }
     .stage-line { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; align-items: baseline; margin-top: 13px; }
     .stages { display: flex; gap: 12px; align-items: center; list-style: none; padding: 0; }
-    .stages li { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #b9c9bb; }
-    .stages li + li::before { content: ""; width: 13px; height: 1px; background: #687c6d; margin-right: 4px; }
+      .stages li { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--hero-label); }
+      .stages li + li::before { content: ""; width: 13px; height: 1px; background: var(--hero-sep); margin-right: 4px; }
     .stages li[aria-current] { color: var(--moss); font-weight: 600; }
-    .stage-count { color: #d8e3d6; font-size: 12px; white-space: nowrap; }
+      .stage-count { color: var(--hero-count); font-size: 12px; white-space: nowrap; }
     .controls {
       display: flex; align-items: center; gap: 9px; padding: 14px clamp(22px, 2.45vw, 36px);
-      border-top: 1px solid #405348; background: var(--forest-deep);
+      border-top: 1px solid var(--hero-line); background: var(--forest-deep);
     }
     .control {
-      min-width: 84px; height: 35px; padding: 0 15px; border: 1px solid #607364; border-radius: 6px;
+      min-width: 84px; height: 35px; padding: 0 15px; border: 1px solid var(--hero-edge); border-radius: 6px;
       display: inline-flex; align-items: center; justify-content: center; gap: 9px;
-      background: transparent; color: #e2e9db; font-size: 13px; font-weight: 560;
+      background: transparent; color: var(--hero-ink-soft); font-size: 13px; font-weight: 560;
     }
-    .control:disabled { color: #9ba99c; border-color: #405447; }
-    .pause { color: #1a3420; background: var(--moss); border-color: var(--moss); }
+      .control:disabled { color: var(--hero-dim); border-color: var(--hero-dim-edge); }
+      .pause { color: var(--hero-accent-ink); background: var(--moss); border-color: var(--moss); }
     .end { margin-left: auto; }
     .play-icon { width: 0; height: 0; border-top: 5px solid transparent; border-bottom: 5px solid transparent; border-left: 8px solid currentColor; }
     .pause-icon { width: 8px; height: 10px; border: solid currentColor; border-width: 0 3px; }
@@ -195,7 +321,7 @@
     .journal-head h2 { white-space: nowrap; }
     .journal button { appearance: none; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; }
     .journal button:disabled { cursor: default; opacity: .45; }
-    .journal :is(button,summary):focus-visible { outline: 2px solid #6e9974; outline-offset: 1px; }
+    .journal :is(button,summary):focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
     .journal svg { display: block; flex: none; width: 17px; height: 17px; fill: currentColor; pointer-events: none; }
     .journal-filters { margin-left: auto; border-radius: 8px; gap: 1px; padding: 3px; background: #edf0e8; }
     .journal-filters button { min-height: 24px; padding: 0 11px; font-size: 12px; line-height: 1; white-space: nowrap; border-radius: 6px; }
@@ -481,7 +607,7 @@
     #split-choose, #split-paste { cursor: pointer; user-select: none; }
     #split-choose:hover, #split-paste:hover { background: #e5efdc; }
     #split-paste { padding: 4px 7px; border-radius: 6px; }
-    #split-feedback { font-size: 13px; margin-top: 10px; color: #855521; }
+    #split-feedback { font-size: 13px; margin-top: 10px; color: var(--warn); }
     .bare { border: 0; background: none; padding: 0; color: #37663f; font-size: 13px; font-weight: 550; }
     .bare:hover { color: #1f4425; }
     .split-guide { margin: 14px 0; font-size: 13.5px; line-height: 1.7; color: #53604f; }
@@ -580,7 +706,7 @@
     .order-tools button { display: grid; place-items: center; padding: 0; width: 27px; height: 28px; border: none; border-radius: 6px; background: transparent; color: #61715e; font-size: 16px; }
     .order-tools button:enabled:hover { background: #e1eadb; }
     .order-tools button:disabled { opacity: .23; }
-    .order-tools button[data-action=delete]:hover { background: #fbeceb; color: #a33b2c; }
+    .order-tools button[data-action=delete]:hover { background: var(--err-bg); color: var(--danger); }
     .order-tools button .mi { font-size: 16px; }
     .route-tags { display: flex; gap: 4px; flex: none; }
     .route-tag { padding: 2px 6px; font-size: 11px; border-radius: 5px; color: #355f3c; background: #e6f0dc; white-space: nowrap; }
@@ -597,7 +723,7 @@
       font: 13px var(--sans); color: var(--ink); outline: 0; min-width: 0; width: 100%; height: 34px;
       padding: 0 10px; border-radius: 7px; border: 1px solid #cfd8cb; background: white;
     }
-    .settings-body :is(input:not([type=checkbox]),select):focus, #discover-search:focus { border-color: #759a64; box-shadow: 0 0 0 3px #6f9a5a1f; }
+    .settings-body :is(input:not([type=checkbox]),select):focus, #discover-search:focus { border-color: var(--focus); box-shadow: 0 0 0 3px #6f9a5a1f; }
     .settings-body .key-control .field { flex: 1; }
     .key-control { align-items: flex-end; }
     .key-value { display: grid; position: relative; min-width: 0; }
@@ -609,8 +735,8 @@
     .key-preview span { min-width: 0; overflow: hidden; white-space: nowrap; color: #71806f; }
     .key-preview:empty, .key-value input:focus + .key-preview { display: none; }
     .key-value input:not(:focus):has(+ .key-preview:not(:empty)) { color: transparent; }
-    .key-control .bare { height: 34px; color: #a23a27; white-space: nowrap; padding-inline: 5px; }
-    .key-control .bare:hover { background: #fbeceb; border-radius: 7px; }
+    .key-control .bare { height: 34px; color: var(--danger); white-space: nowrap; padding-inline: 5px; }
+    .key-control .bare:hover { background: var(--err-bg); border-radius: 7px; }
     .key-control .replace-key { color: #37663f; }
     .key-control .replace-key:hover { background: #e1eadb; }
     @media (max-width: 520px) {
@@ -638,7 +764,7 @@
     .discovered-item:hover { background: #f1f5eb; }
     .discovered-item:has(:disabled) { color: var(--muted); cursor: default; }
     .discover-name { font: 13px/1.6 var(--mono); flex: 1; }
-    #discover-note { margin-block: 10px; color: #855521; }
+    #discover-note { margin-block: 10px; color: var(--warn); }
     .settings-note { flex: 1; }
     @media (max-width: 720px) {
       :is(#settings-dialog, #discover-dialog) { --pad: 14px; }
@@ -669,7 +795,7 @@
     #settings-nav button::after { content: ''; width: 6px; height: 6px; margin-left: auto; border-radius: 50%; }
     #settings-nav button.dirty::after { background: #a26317; }
     #settings-reset-all { margin: auto 6px 0; text-align: left; padding: 4px 8px; font-size: 12px; color: var(--muted); }
-    #settings-reset-all:hover { color: #a33e21; }
+    #settings-reset-all:hover { color: var(--danger); }
     #settings-dialog .settings-body { padding: 20px var(--pad) 24px; scrollbar-gutter: stable; }
     #settings-dialog .settings-toolbar { border: 0; padding: 0 0 16px; margin: 0; gap: 10px; }
     #settings-dialog .settings-toolbar p { max-width: 68ch; line-height: 1.65; margin-top: 4px; font-size: 12.5px; }
@@ -936,6 +1062,52 @@
       background: none;
       color: #a1aa9b;
     }
+    /* 主题选择器 */
+    .pref-row:has(.theme-grid) { flex-wrap: wrap; align-items: flex-start; }
+    .pref-row:has(.theme-grid) .pref-control { flex: 1 1 100%; max-width: 100%; justify-content: flex-start; }
+    .theme-grid { display: grid; flex: 1; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+    .theme-chip { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); color: var(--ink); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
+    .theme-chip:hover { border-color: var(--accent-line); }
+    .theme-chip[aria-checked="true"] { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-soft); }
+    .theme-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+    .theme-chip-art { position: relative; flex: none; width: 38px; height: 26px; border-radius: 5px; overflow: hidden; background: var(--sw-canvas); box-shadow: inset 0 0 0 1px #0000001f; }
+    .theme-chip-art i { position: absolute; display: block; border-radius: 2px; }
+    .theme-chip-art i:nth-child(1) { inset: 0 0 auto; height: 7px; border-radius: 0; background: var(--sw-brand); }
+    .theme-chip-art i:nth-child(2) { left: 4px; top: 11px; width: 16px; height: 10px; background: var(--sw-surface); }
+    .theme-chip-art i:nth-child(3) { right: 4px; top: 11px; width: 10px; height: 10px; background: var(--sw-accent); }
+    .theme-chip[data-theme-pick="system"] .theme-chip-art { background: linear-gradient(90deg, #f0f1ea 50%, #131c19 50%); }
+    .theme-chip[data-theme-pick="system"] .theme-chip-art i:nth-child(1) { background: linear-gradient(90deg, #1c3028 50%, #172e25 50%); }
+    .theme-chip[data-theme-pick="system"] .theme-chip-art i:nth-child(2) { background: linear-gradient(90deg, #fcfcf8 50%, #1d2925 50%); }
+    .theme-chip[data-theme-pick="system"] .theme-chip-art i:nth-child(3) { background: #c5e892; }
+
+    /* ── 主题覆盖层 ──────────────────────────────────────────────────────
+       只替换表面色与文字色，不改排版和尺寸。森林绿不加 .themed，保持原样。 */
+    .themed body { background-color: var(--canvas); background-image: none; }
+    .themed :is(.app-shell,.topbar,.journal,.sheet,#go-quota,.quota-toggle,.quota-toggle:hover,.journal-scroll,.journal-head,.journal th,.split-foot,.selection,.local-note,.folder-art,.prefs-aside) { background-color: var(--paper) !important; color: var(--ink); border-color: var(--rule); }
+    .themed :is(.choose,.bare,.dismiss,.icon-btn,.split-guide,.destination,.journal-actions button,.journal-filters button,.quota-label,.quota-toggle,.quota-identity,.quota-detail p,.quota-label b,.window-btn,.state-mark,.state-mark.done,.form-switch,.source-actions button,.key-control .replace-key,.pref-help,.prefs-route li b,.order-tools button,.log-actions button,#settings-nav button) { color: var(--muted); border-color: var(--line); }
+    .themed :is(.choose,.source-actions button,.dismiss,.icon-btn,.dlg-btn:not(.primary),.quota-sample,.journal-filters,.log-details pre,.app-shell .journal-scroll thead th,.log-actions button,.sheet .prefs-card,.sheet .config,.sheet .go-credentials,.sheet .prefs-preview figure,.sheet .prefs-preview figcaption,#settings-quota,#split-choose) { background-color: var(--panel) !important; color: var(--ink); border-color: var(--line); }
+    .themed .sheet :is(input:not([type=checkbox],[type=range]),select,textarea,.key-preview,.preview,.model-card,.effort-map,.discover-name,.discovered-item) { background-color: var(--field) !important; border-color: var(--field-line); color: var(--ink); }
+    .themed :is(.dlg-btn.primary,.journal-filters button[aria-pressed=true],.journal tr.latest td,.batch-list li.active-batch,.prefs-route li em,.bare:hover,#settings-nav button[aria-selected=true],#settings-nav button:hover,.window-btn:not([data-win=close]):hover,.discovered-item:hover) { background-color: var(--accent-soft) !important; color: var(--accent-soft-ink); border-color: var(--accent-line); }
+    .themed #split-feedback,.themed .journal tr[data-level=WARNING] td,.themed .quota-low b { color: var(--warn); }
+    .themed .journal tr[data-level=WARNING] td { background: var(--warn-bg) !important; }
+    .themed .journal tr[data-level=ERROR] td { background: var(--err-bg) !important; color: var(--err); }
+    .themed :is(.journal .log-status svg,.journal .log-status) { color: inherit; }
+    .themed .journal tr[data-level=SUCCESS] .log-status,.themed .quota-info button,.themed .split-head h2 .mi { color: var(--ok); }
+    .themed .sheet .bare:not(.replace-key)[data-action=clear-key],.themed .sheet #go-clear { color: var(--danger); }
+    .themed .sheet button:disabled { opacity: .55; }
+    /* 日志正文原本写死深绿，深色主题下需回到正文色；表头保持次级色。 */
+    .themed .journal :is(td,th) { color: var(--ink); }
+    .themed .journal th { color: var(--muted); }
+    .themed .active-batch .chapter,.themed .active-batch .batch-num { color: var(--accent-soft-ink); }
+    /* 开关沿用 Bootstrap 的结构，只换轨道颜色。 */
+    .themed .form-switch .form-check-input { background-color: var(--field-line); }
+    .themed .form-switch .form-check-input:checked { background-color: var(--switch-on); }
+    .themed .form-switch:hover .form-check-input { background-color: var(--field-line); }
+    .themed .form-switch:hover .form-check-input:checked { background-color: var(--switch-on); }
+    .themed .form-switch .form-check-input:focus-visible { outline-color: var(--focus); }
+    .themed :is(#settings-dialog,#discover-dialog) { accent-color: var(--accent-ink); }
+    .themed .settings-toolbar .dlg-btn { background: var(--panel) !important; border-color: var(--line); color: var(--accent-ink); }
+    .themed .state-mark.waiting::after { color: var(--muted); }
   </style>
 </head>
 <body>
@@ -1510,7 +1682,7 @@
       find('#log-export').addEventListener('click', () => {
         const value = text();
         if (window.pywebview?.api?.export_log) return callNative('export_log',value);
-        if (location.hash === '#desktop') return notify('日志导出尚未就绪');
+      if (window.qbankMode === 'desktop') return notify('日志导出尚未就绪');
         const link = element('a');
         link.href = URL.createObjectURL(new Blob(['\uFEFF',value], {type:'text/plain;charset=utf-8'}));
         link.download = '护理题库-处理日志.txt';
@@ -1539,7 +1711,7 @@
       }
       window.qbankJournal = {append, clear, flush, text, configure};
       clear();
-      if (!['#desktop','#demo'].includes(location.hash)) {
+      if (!['desktop','demo'].includes(window.qbankMode)) {
         const sample = [
           ['14:31:06', 'INFO', '分批处理', '开始处理「泌尿系统护理」，共 8 张图片。'],
           ['14:31:54', 'SUCCESS', '图片识别', '已识别 8 张图片，按页码拼接完成。'],
@@ -2084,11 +2256,21 @@
       const temperature = (group,value) => num(group+'.temperature','温度',value,0,2,'','较低的值让输出更稳定。',.01);
       const timeout = group => num(group+'.timeout_seconds','请求超时',300,1,86400,'秒','单次模型请求的等待上限。',.1);
       const preferred = stage => ['prefer.'+stage,'优先模型','','仅列出已启用且输入类型匹配的模型。',{stage}];
+      // 主题卡片的预览配色：画布、顶栏、卡片、强调色。
+      const themeSwatches = {
+        forest:['#f0f1ea','#1c3028','#fcfcf8','#c5e892'],
+        dark:['#131c19','#172e25','#1d2925','#c5e892'],
+        dracula:['#21222c','#191a21','#282a36','#bd93f9'],
+        win11:['#f3f3f3','#0f6cbd','#ffffff','#60cdff'],
+        'win11-dark':['#1f1f1f','#12354f','#2b2b2b','#60cdff'],
+        nord:['#2e3440','#272c36','#3b4252','#88c0d0'],
+        system:['#f0f1ea','#1c3028','#fcfcf8','#c5e892']
+      };
       const prepOn = 'lecture_scan.vlm.use_preprocess';
       const schema = {
         general:[
           ['界面与启动',[
-            select('general.theme','界面主题','forest',{forest:'森林绿',dark:'深色',system:'跟随系统'}),
+            select('general.theme','界面主题','forest',{forest:'森林绿',dark:'深色',dracula:'德古拉',win11:'Win11 浅色','win11-dark':'Win11 深色',nord:'北境夜',system:'跟随系统'}),
             flag('general.size','恢复上次窗口大小'),flag('general.position','恢复上次窗口位置'),
             flag('general.folder','记住上次选择的图片目录'),flag('general.tray','最小化到系统托盘',false),
             flag('general.console','显示后台控制台',false,'下次从桌面快捷方式启动时生效。')]],
@@ -2173,7 +2355,7 @@
       }
       const offlineDefaults = Object.fromEntries([...definitions].map(([k,d]) => [k,d.field[2]]));
       const clone = value => structuredClone(value);
-      let defaults = {}, options = {}, initial = {}, initialProviders = [], activeTab = 'models';
+let defaults = {}, options = {}, initial = {}, initialProviders = [], activeTab = 'models', themeCommitted = false;
       let modelCount = '', modified = false, previewData = null, previewBusy = false;
       let previewTimer = 0, previewQueued = false;
       const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
@@ -2213,7 +2395,14 @@
         const id = fieldId(key), attrs = `id="${id}" data-option="${key}" aria-describedby="${id}-help"`;
         const defaultValue = displayVal(key,defaults[key]);
         let control = '', hint = typeof sample === 'boolean' ? (defaultValue?'开启':'关闭') : defaultValue;
-        if (typeof sample === 'boolean') {
+        if (key === 'general.theme') {
+          const choices = Object.entries(config.choices || {});
+          hint = choices.find(([v])=>v===defaultValue)?.[1] || defaultValue;
+          control = `<div class="theme-grid" role="radiogroup" aria-label="${esc(label)}">${choices.map(([v,t]) => {
+            const [canvas,brand,surface,accent] = themeSwatches[v] || themeSwatches.forest;
+            return `<button type="button" role="radio" aria-checked="${v===value}" data-theme-pick="${esc(v)}" class="theme-chip" style="--sw-canvas:${canvas};--sw-brand:${brand};--sw-surface:${surface};--sw-accent:${accent}"><span class="theme-chip-art" aria-hidden="true"><i></i><i></i><i></i></span><span>${esc(t)}</span></button>`;
+          }).join('')}</div>`;
+        } else if (typeof sample === 'boolean') {
           control = `<span class="form-switch"><input ${attrs} type="checkbox" class="form-check-input" role="switch" ${value?'checked':''}></span>`;
         } else if (config.stage || config.choices) {
           const choices = config.stage ? [['','自动 · 按模型顺序'], ...candidates(config.stage).map(m=>[m.value,`${m.label} · ${m.provider}`])] : Object.entries(config.choices);
@@ -2269,6 +2458,7 @@
         }
         if (tab==='vision') markup += `<div class="prefs-card"><div class="pref-row"><div class="pref-label">图片预处理<small>可在图片预处理页修改并预览效果。</small></div><button class="bare" data-to="preprocess" type="button">${options[prepOn]?'已开启':'已关闭'} · 前往设置 →</button></div></div>`;
         fields.innerHTML = markup; syncEnabled(); refreshChanges(); setError();
+        if (tab==='general') window.qbankTheme.preview(options['general.theme'] || 'forest');
         if (tab==='account') paintUsage();
         if (tab==='preprocess') { showPreview(); schedulePreview(); }
         body.scrollTop = 0;
@@ -2287,6 +2477,13 @@
       fields.addEventListener('click', event => {
         const target = event.target.closest('button');
         if (!target) return;
+        if (target.dataset.themePick) {
+          options['general.theme'] = target.dataset.themePick;
+          for (const item of target.parentElement.children) item.setAttribute('aria-checked', String(item === target));
+          window.qbankTheme.preview(target.dataset.themePick);
+          refreshChanges();
+          return;
+        }
         if (target.dataset.to) showTab(target.dataset.to);
         if (target.id==='settings-folder') chooseOutput(target);
         if (target.id==='preview-choose' || target.id==='preview-reload') requestPreview(target.id==='preview-choose');
@@ -2640,6 +2837,7 @@
             saved = demoSettings;
             window.qbankJournal.configure(saved.options);
           }
+          themeCommitted = true;
           settingsDialog.close();
           window.dispatchEvent(new CustomEvent('qbank-models-saved',{detail:saved}));
         } catch (error) {
@@ -2657,6 +2855,9 @@
       settingsDialog.addEventListener('cancel', event => { event.preventDefault(); closeEditor(); });
       settingsDialog.addEventListener('close', () => {
         if (settingsDialog.open) return;
+        // 未保存时退回已保存的主题，保存时保留刚选中的主题。
+        window.qbankTheme.apply(themeCommitted ? options['general.theme'] : initial['general.theme'] || 'forest');
+        themeCommitted = false;
         generation++; providers = []; expanded = edited = selection = null;
         cancelPreviewTimer();
         previewData = null; previewBusy = false; initialProviders=[]; modified=false; fields.replaceChildren();

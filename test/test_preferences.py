@@ -50,6 +50,11 @@ def test_validation(value):
     with pytest.raises(SettingsError): checked(value)
 
 
+@pytest.mark.parametrize('theme',['forest','dark','dracula','win11','win11-dark','nord','system'])
+def test_theme_choices(theme):
+    assert checked({'general.theme':theme})['general.theme']==theme
+
+
 def config():
     items=[dict(id=mid,on=True,text=True,image=True) for mid in ['reader','writer','teacher']]
     return ds.DesktopSettings().updated({'providers':[{
