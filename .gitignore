@@ -35,3 +35,7 @@ nursing_textbook/
 
 # Ad-hoc
 *.plan.md
+_tmp_*
+
+# 本地配置（含密钥，不入库；模板见 .env.example）
+.env
