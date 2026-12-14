@@ -37,7 +37,7 @@
       }
     }
     const recursive = options['split.recursive'] ? '（含子文件夹）' : '';
-    dialog.querySelector('.split-guide').textContent = `选择微信图片所在目录${recursive}，粘贴聊天记录后核对匹配结果。图片后的章节消息决定分组。`;
+    dialog.querySelector('.split-guide').textContent = `选择微信图片所在目录${recursive}，粘贴聊天记录后核对匹配结果。图片后的章节消息决定分组，只采用发过图片的人的消息，撤回提示会被忽略。`;
     dialog.querySelector('.local-note').textContent = options['split.mode']==='move'
       ? '确认移动后会移除原图，请仔细核对。' : '确认后复制到新的分章目录，保留原图。';
     if (dialog.open) queuePreview();

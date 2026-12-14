@@ -14,6 +14,9 @@
 
 分组规则：一段图片后面紧跟的那条「章节消息」（例如 ``内科8``）就是这组图片的归属；
 末尾没有章节消息的图片归入「未归类」。
+
+只采用**发过图片的人**的消息：群聊里其他人发的闲聊常带数字，会被误判成章节消息。
+「某某撤回了一条消息」这类提示整条忽略，不参与配对。
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ TIME_RE = re.compile(
     r"^\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*\d{1,2}:\d{2}"
     r"|^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\s+\d{1,2}:\d{2}"
 )
+# 撤回提示：整条消息只有撤回通知时忽略。
+RECALL_RE = re.compile(r"[^\n]{0,40}?(?:撤回了一条消息|消息已撤回)[。.!！]?")
 # 12 个字符以内、且包含数字的短消息视为章节消息（内科8 / 第8章 / 内科 9 / 8）。
 # 「好的」「收到」等不含数字的闲聊不会被误判。
 DEFAULT_MARKER_RE = r"^(?=.*\d).{1,12}$"
@@ -108,21 +113,43 @@ def name_key(name: str) -> str:
     return f"{m.group(1)}_{m.group(2)}" if m else "stem:" + stem
 
 
+def is_recall_message(content: str) -> bool:
+    """整条消息只是「某某撤回了一条消息」这类提示时返回 True。"""
+    return bool(RECALL_RE.fullmatch((content or "").strip()))
+
+
 def _emit_message(lines: list[str], events: list[dict], marker_re: re.Pattern) -> None:
     body = lines
+    sender = ""
     if len(lines) >= 2 and TIME_RE.match(lines[1]):
+        sender = lines[0].strip()
         body = lines[2:]
     content = "\n".join(body).strip()
-    if not content:
+    if not content or is_recall_message(content):
         return
     if content.startswith(IMG_TAG):
-        events.append({"kind": "image", "name": content[len(IMG_TAG) :].strip()})
+        events.append({"kind": "image", "name": content[len(IMG_TAG) :].strip(), "sender": sender})
     elif content.startswith("["):
-        events.append({"kind": "other", "text": content.splitlines()[0]})
+        events.append({"kind": "other", "text": content.splitlines()[0], "sender": sender})
     elif len(body) == 1 and marker_re.match(content):
-        events.append({"kind": "marker", "text": content})
+        events.append({"kind": "marker", "text": content, "sender": sender})
     else:
-        events.append({"kind": "text", "text": content.splitlines()[0]})
+        events.append({"kind": "text", "text": content.splitlines()[0], "sender": sender})
+
+
+def _drop_other_members(events: list[dict]) -> list[dict]:
+    """只保留发过图片的人的消息，其他人发的整段忽略。
+
+    没有可识别的图片发送者（例如记录里没有昵称行）时保持原样，
+    避免把整段聊天当成「别人」丢掉。
+    """
+    senders = {e["sender"] for e in events if e["kind"] == "image" and e.get("sender")}
+    if not senders:
+        return events
+    return [
+        e for e in events
+        if e["kind"] == "image" or not e.get("sender") or e["sender"] in senders
+    ]
 
 
 def parse_chat_events(text: str, marker_re: re.Pattern) -> list[dict]:
@@ -154,7 +181,7 @@ def parse_chat_events(text: str, marker_re: re.Pattern) -> list[dict]:
             continue
         cur.append(line)
     flush()
-    return events
+    return _drop_other_members(events)
 
 
 def _list_files(src_dir: Path, recursive: bool) -> list[Path]:

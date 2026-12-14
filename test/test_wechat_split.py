@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from mm_qbank.wechat_split import (
+    DEFAULT_MARKER_RE,
     apply_split,
     chapter_folder,
+    is_recall_message,
     name_key,
     parse_chat_events,
     plan_split,
@@ -36,6 +38,23 @@ CHAT = """神童小敏敏
 内科9
 """
 
+OTHER_MEMBERS_CHAT = """神童小敏敏
+2026年12月13日 18:16
+[图片] 微信图片_20261213181651_1967.dat
+
+同学乙
+2026年12月13日 18:17
+内科7
+
+神童小敏敏
+2026年12月13日 18:17
+神童小敏敏撤回了一条消息
+
+神童小敏敏
+2026年12月13日 18:18
+内科8
+"""
+
 
 def _touch(d: Path, *names: str) -> None:
     d.mkdir(parents=True, exist_ok=True)
@@ -51,14 +70,38 @@ def test_name_key_normalizes_exported_suffix() -> None:
 def test_parse_chat_events_marks_images_and_chapters() -> None:
     import re
 
-    from mm_qbank.wechat_split import DEFAULT_MARKER_RE
-
     events = parse_chat_events(CHAT, re.compile(DEFAULT_MARKER_RE))
     kinds = [e["kind"] for e in events]
     assert kinds.count("image") == 3
     assert [e["text"] for e in events if e["kind"] == "marker"] == ["内科8", "内科9"]
     # 「收到」不含数字，不能当章节
     assert "收到" not in [e["text"] for e in events if e["kind"] == "marker"]
+
+
+def test_parse_chat_events_ignores_other_members_and_recalls() -> None:
+    import re
+
+    events = parse_chat_events(OTHER_MEMBERS_CHAT, re.compile(DEFAULT_MARKER_RE))
+    # 同学乙没发过图片，他发的「内科7」不能成为章节；撤回提示整条丢弃。
+    assert [e["text"] for e in events if e["kind"] == "marker"] == ["内科8"]
+    assert all(e["sender"] == "神童小敏敏" for e in events)
+
+
+def test_parse_chat_events_ignores_recall_even_with_loose_rule() -> None:
+    import re
+
+    # 自定义规则很宽时，撤回提示也不能被当成章节消息。
+    events = parse_chat_events(OTHER_MEMBERS_CHAT, re.compile(r"^.{1,20}$"))
+    assert [e["text"] for e in events if e["kind"] == "marker"] == ["内科8"]
+    assert not any("撤回" in e.get("text", "") for e in events)
+
+
+def test_recall_message_detection() -> None:
+    assert is_recall_message("神童小敏敏撤回了一条消息")
+    assert is_recall_message("你撤回了一条消息。")
+    assert is_recall_message("消息已撤回")
+    assert not is_recall_message("撤回了一条消息的截图，看看")
+    assert not is_recall_message("内科8")
 
 
 def test_chapter_folder_rules() -> None:
@@ -84,6 +127,15 @@ def test_plan_split_groups_by_following_chapter(tmp_path: Path) -> None:
     assert plan.total_missing == 0
     assert plan.unused == []
     assert any("内科8" in line for line in summary_lines(plan))
+
+
+def test_plan_split_ignores_other_members_and_recalls(tmp_path: Path) -> None:
+    _touch(tmp_path, "微信图片_20261213181651_1967_13.png")
+    plan = plan_split(OTHER_MEMBERS_CHAT, tmp_path)
+    assert plan.n_markers == 1
+    assert [g.folder_name for g in plan.groups] == ["8"]
+    assert [i.name for i in plan.groups[0].images] == ["微信图片_20261213181651_1967.dat"]
+    assert plan.total_found == 1 and plan.total_missing == 0 and plan.unused == []
 
 
 def test_plan_split_reports_missing_and_unused(tmp_path: Path) -> None:
