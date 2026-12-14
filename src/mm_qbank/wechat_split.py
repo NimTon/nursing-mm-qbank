@@ -171,6 +171,7 @@ def plan_split(
     dir_rule: str = "number",
     marker_regex: str | None = None,
     recursive: bool = False,
+    images_only: bool = False,
 ) -> SplitPlan:
     """解析聊天记录并扫描 ``src_dir``，给出分章方案（不移动文件）。"""
     marker_re = re.compile(marker_regex or DEFAULT_MARKER_RE)
@@ -198,6 +199,8 @@ def plan_split(
         groups.append(SplitGroup(chapter="", folder_name=UNSORTED_DIR, images=pending))
 
     files = _list_files(src_dir, recursive)
+    if images_only:
+        files = [p for p in files if p.suffix.lower() in {'.png', '.jpg', '.jpeg', '.bmp', '.webp'}]
     index: dict[str, Path] = {}
     for p in files:
         index.setdefault(name_key(p.name), p)
