@@ -5,10 +5,14 @@ import io
 import logging
 import uuid
 from typing import Any
+from urllib.parse import urlsplit
 
+import httpx
 from openai import OpenAI
 
 from mm_qbank import __version__
+from mm_qbank.config import ModelEndpoint
+from mm_qbank.llm.policy import RequestPolicy
 
 # 兼容网关（如 DashScope）对单张 image_url data-uri 的字节上限；略留余量避免等于边界仍被拒
 _DATA_URI_ITEM_MAX_BYTES = 20971520
@@ -104,7 +108,24 @@ def _shrink_image_for_data_uri(image_bytes: bytes, content_type: str) -> tuple[b
     )
 
 
+class _AzureV1(OpenAI):
+    """Azure OpenAI v1 与 OpenAI 的补全路径相同，但使用 api-key 头。"""
+
+    @property
+    def auth_headers(self) -> dict[str, str]:
+        return {'api-key': self.api_key}
+
+
 class OpenAICompatClient:
+    @classmethod
+    def for_endpoint(cls, endpoint: ModelEndpoint, *, default_headers: dict[str, str] | None = None) -> OpenAICompatClient:
+        client = cls(api_key=endpoint.api_key, base_url=endpoint.base_url, default_headers=default_headers,
+                     policy=getattr(endpoint, 'policy', None), protocol=getattr(endpoint, 'protocol', 'openai'))
+        client._reasoning_effort = endpoint.reasoning_effort
+        client._max_tokens = endpoint.max_tokens
+        client._provider_id = getattr(endpoint, 'provider_id', '')
+        return client
+
     def __init__(
         self,
         *,
@@ -112,22 +133,39 @@ class OpenAICompatClient:
         base_url: str | None,
         timeout: float = 180.0,
         default_headers: dict[str, str] | None = None,
+        policy: RequestPolicy | None = None,
+        protocol: str = 'openai',
     ) -> None:
         if not api_key:
             raise ValueError("缺少 API 密钥：多模态使用 VLM_API_KEY，纯文本使用 LLM_API_KEY（见 .env.example）")
+        self._reasoning_effort: str | None = None
+        self._max_tokens: int | None = None
         kw: dict[str, Any] = {"api_key": api_key, "base_url": base_url, "timeout": timeout}
+        self._policy = policy
+        self._provider_id = ''
+        if policy is not None:
+            kw['max_retries'] = 0  # 交给任务级策略调度，避免每次尝试又在 SDK 中重试。
         headers = dict(default_headers or {})
         # OpenCode Go 网关要求带 ``x-opencode-session`` 会话头才能路由；
         # 每个客户端实例（≈ 每次流水线运行/阶段）生成一个稳定会话 ID。
-        if base_url and "opencode.ai" in base_url.lower():
+        if base_url and urlsplit(base_url).hostname == "opencode.ai":
             headers.setdefault("x-opencode-session", uuid.uuid4().hex)
             headers.setdefault("User-Agent", f"nursing-mm-qbank/{__version__}")
+        if protocol not in ('openai', 'azure'):
+            raise ValueError('请选择支持的 API 协议。')
+        if protocol == 'azure':
+            if not base_url:
+                raise ValueError('请填写 Azure OpenAI v1 的基础地址。')
+            headers = {k: v for k, v in headers.items() if k.lower() not in ('authorization', 'api-key')}
+            # 自定义认证头不会被 HTTPX 自动剥离，禁止跟随跳转到其它地址。
+            kw['http_client'] = httpx.Client(follow_redirects=False)
         if headers:
             kw["default_headers"] = headers
-        self._client = OpenAI(**kw)
+        self._client = (_AzureV1 if protocol == 'azure' else OpenAI)(**kw)
 
-    @staticmethod
-    def _effort_kwargs(effort: str | None, kind: str) -> dict[str, Any]:
+    def _effort_kwargs(self, effort: str | None, kind: str) -> dict[str, Any]:
+        if effort is None:
+            effort = self._reasoning_effort
         value = effort if effort is not None else _default_effort(kind)
         value = (value or "").strip()
         if value.lower() in _EFFORT_OFF:
@@ -139,14 +177,22 @@ class OpenAICompatClient:
         带可选参数降级：先带全部可选参数请求，若网关明确报“参数不支持”，
         逐个去掉该参数重试；其它错误（429/超时/5xx）直接抛出。
         """
+        if self._max_tokens is not None:
+            base["max_tokens"] = min(base.get("max_tokens", self._max_tokens), self._max_tokens)
         params = list(optional)
         while True:
             kwargs = {**base, **dict(params)}
             try:
-                return self._client.chat.completions.create(**kwargs)
+                create = self._client.chat.completions.create
+                response = self._policy.request(create, kwargs) if self._policy is not None else create(**kwargs)
+                if self._policy is not None and self._policy.on_call:
+                    self._policy.on_call(self._provider_id, kwargs['model'], True)
+                return response
             except Exception as e:  # noqa: BLE001
                 names = [k for k, _ in params]
                 if not params or not _is_unsupported_param_error(e, names):
+                    if self._policy is not None and self._policy.on_call and not self._policy.cancel_event.is_set():
+                        self._policy.on_call(self._provider_id, kwargs['model'], False)
                     raise
                 msg = (str(e) or "").lower()
                 hit = next((k for k in names if k.lower() in msg), None)

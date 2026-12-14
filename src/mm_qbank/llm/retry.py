@@ -3,7 +3,11 @@ from __future__ import annotations
 import random
 import time
 from collections.abc import Callable
-from typing import Any, TypeVar
+from concurrent.futures import CancelledError
+from typing import TYPE_CHECKING, Any, TypeVar
+
+if TYPE_CHECKING:
+    from mm_qbank.llm.policy import RequestPolicy
 
 try:
     # openai>=1.x
@@ -141,12 +145,13 @@ def call_with_retries_timeout(
     max_sleep_s: float = 8.0,
     on_retry: Callable[[int, BaseException, float, float], Any] | None = None,
     fatal_check: Callable[[BaseException], bool] | None = None,
+    policy: RequestPolicy | None = None,
 ) -> T:
     """
     带 timeout 递增的重试：
     - 第 1 次使用 base_timeout_s
-    - 若第 1 次异常为 timeout，则第 2 次开始使用 2*base_timeout_s（满足“timeout 则第二次等待两倍”）
-    - 其余网络/HTTP 可重试错误仍按指数退避重试
+    - 超时后将后续请求延长至基准值的指定倍数（默认 2 倍，不累乘）。
+    - 有任务策略时使用其退避参数，并在等待中响应取消。
     - fatal_check: 返回 True 的错误不再重试，直接抛出（默认：额度/限流/鉴权类错误）
 
     on_retry 回调参数: (attempt_idx, exc, sleep_s, next_timeout_s)
@@ -154,23 +159,37 @@ def call_with_retries_timeout(
     check = fatal_check or is_failover_error
     if tries < 1:
         tries = 1
-    timeout_s = float(base_timeout_s)
+    if policy:
+        base_sleep_s, max_sleep_s = policy.initial, policy.maximum
     next_timeout_s = float(base_timeout_s)
     for attempt in range(1, tries + 1):
+        if policy:
+            policy.check_cancelled()
         timeout_s = next_timeout_s
         try:
             return fn(timeout_s)
         except Exception as e:  # noqa: BLE001
-            if attempt >= tries or (not _is_retryable_exc(e)) or check(e):
+            retryable = _is_retryable_exc(e)
+            if policy:
+                policy.check_cancelled()
+                if policy.immediate_switch(e) is not None:
+                    raise
+                status = getattr(e, 'status_code', None)
+                retryable |= isinstance(e, (TimeoutError, ConnectionError)) or (
+                    isinstance(status, int) and 500 <= status < 600
+                )
+            if attempt >= tries or not retryable or check(e):
                 raise
-            # 如果发生 timeout：下一次开始用 2x timeout_seconds（只要求第二次变 2x，这里保持 2x 直到结束）
-            if _is_timeout_exc(e):
-                next_timeout_s = float(base_timeout_s) * 2.0
-            # exponential backoff with jitter
-            sleep_s = min(max_sleep_s, base_sleep_s * (2 ** (attempt - 1)))
-            sleep_s = sleep_s * (0.75 + random.random() * 0.5)
+            if _is_timeout_exc(e) or (policy and isinstance(e, TimeoutError)):
+                next_timeout_s = float(base_timeout_s) * (policy.multiplier if policy else 2)
+            step = 2 ** (attempt - 1) if not policy or policy.exponential else 1
+            sleep_s = min(max_sleep_s, base_sleep_s * step)
+            if not policy:
+                sleep_s *= 0.75 + random.random() * 0.5
             if on_retry is not None:
                 on_retry(attempt, e, float(sleep_s), float(next_timeout_s))
-            time.sleep(float(sleep_s))
+            if not policy:
+                time.sleep(float(sleep_s))
+            elif policy.cancel_event.wait(sleep_s):
+                raise CancelledError('任务已取消') from None
     return fn(next_timeout_s)
-

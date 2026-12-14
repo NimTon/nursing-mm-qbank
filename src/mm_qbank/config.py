@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
@@ -155,6 +156,53 @@ def resolve_llm_model(cfg: dict[str, Any], *, override: str | None = None) -> st
     if yaml_m:
         return yaml_m
     return llm_text_settings()["text_model"] or "gpt-4o-mini"
+
+
+@dataclass(frozen=True)
+class ModelEndpoint:
+    model: str
+    base_url: str | None
+    api_key: str = field(repr=False)
+    reasoning_effort: str | None = None
+    max_tokens: int | None = None
+    policy: Any = field(default=None, repr=False, compare=False)
+    protocol: str = 'openai'
+    provider_id: str = ''
+
+
+@dataclass(frozen=True)
+class ModelRoutes:
+    """一次桌面任务使用的有序模型列表。空列表代表用户已停用整组。"""
+
+    llm: tuple[ModelEndpoint, ...]
+    vlm: tuple[ModelEndpoint, ...]
+
+
+def model_endpoints(
+    kind: Literal["llm", "vlm"], cfg: dict[str, Any], *,
+    override: str | None = None, routes: ModelRoutes | None = None,
+) -> tuple[ModelEndpoint, ...]:
+    if routes is not None:
+        selected = routes.llm if kind == "llm" else routes.vlm
+        if not selected:
+            capability = "文本" if kind == "llm" else "图片"
+            raise ValueError(f"请在模型配置中启用支持{capability}输入的模型。")
+        return selected
+
+    # 旧版 GUI 和命令行保留原来的环境变量、YAML 和命令行覆盖顺序。
+    if kind == "llm":
+        primary, backup = llm_text_settings(), llm_text_fallback_settings
+        model, field_name = resolve_llm_model(cfg, override=override), "text_model"
+    else:
+        primary, backup = vlm_settings(), vlm_fallback_settings
+        model, field_name = resolve_vlm_model(cfg, override=override), "mm_model"
+    endpoints = [ModelEndpoint(model, primary["base_url"], primary["api_key"] or "")]
+    for second in (False, True):
+        settings = backup(second=second)
+        key, name = settings["api_key"], settings[field_name]
+        if key and name:
+            endpoints.append(ModelEndpoint(name, settings["base_url"], key))
+    return tuple(endpoints)
 
 
 def load_config(config_path: Path | None = None) -> dict[str, Any]:
