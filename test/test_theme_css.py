@@ -11,7 +11,7 @@ PAGE = project_root() / "docs" / "gui-prototype.html"
 THEMES = set(CHOICES["general.theme"]) - {"forest", "system"}
 PALETTE = re.compile(r'html\[data-theme="([a-z0-9-]+)"\]\s*\{(.*?)\}', re.S)
 TOKENS = ("--canvas", "--paper", "--ink", "--muted", "--line", "--moss", "--panel", "--field",
-          "--hero-ink", "--switch-on")
+          "--hero-ink", "--switch-on", "--brand-1", "--art-bg", "--chip-bg", "--primary", "--scroll-thumb")
 
 
 def _css() -> str:
