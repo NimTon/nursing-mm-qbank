@@ -9,25 +9,18 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from mm_qbank.config import (
-    llm_text_fallback_settings,
-    load_config,
-    llm_text_settings,
-    project_root,
-    resolve_llm_model,
-    resolve_vlm_model,
-    vlm_fallback_settings,
-    vlm_settings,
-)
+from mm_qbank.config import ModelRoutes, load_config, model_endpoints, project_root
 from mm_qbank.io.xlsx_out import write_refined_rows_to_xlsx
-from mm_qbank.io.docx_out import write_lecture_handout_docx
 from mm_qbank.llm.client import OpenAICompatClient
 from mm_qbank.llm.failover import RouteState, call_with_failover_timeout
 from mm_qbank.llm.jsonutil import parse_json_object
-from mm_qbank.pipeline.lecture_content_run import run_lecture_content_on_refined_rows
+from mm_qbank.pipeline.lecture_content_run import (
+    LectureStageError, export_paths, pipeline_config, run_lecture_content_on_refined_rows,
+)
 from mm_qbank.pipeline.refine_run import run_refine_on_rows
 from mm_qbank.pipeline.scan_common import cap_workers, content_type, wait_unpaused
 from mm_qbank.pipeline.vlm_merge import aggregate_bucket_key
@@ -40,6 +33,11 @@ _log = logging.getLogger(__name__)
 _SCAN_SUBDIR = "scan_pages"
 _SCAN_MANIFEST = "scan_pages.jsonl"
 _PAGE_MARKER = "=== 页码 {page} ==="
+StageCallback = Callable[[str, dict[str, Any]], None]
+
+
+class _AssemblyCancelled(ValueError):
+    """拆题调用的取消信号，由上层转为 cancelled 结果。"""
 
 # 后处理兜底：去掉常见培训机构噪音行
 _NOISE_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -91,9 +89,9 @@ def _parse_scan_vlm_response(
         s = _strip_wrapping_artifacts(raw)
         data = parse_json_object(s)
     except Exception:  # noqa: BLE001
-        return "", "", [], {"parse_error": "json", "raw_preview": raw[:8000]}
+        return "", "", [], {"parse_error": "json"}
     if not isinstance(data, dict):
-        return "", "", [], {"parse_error": "not_object", "raw_preview": raw[:8000]}
+        return "", "", [], {"parse_error": "not_object"}
     page_no = str(data.get("页码", data.get("page_number", "")) or "").strip()
     chapter = str(
         data.get("章节标题", data.get("chapter_title", data.get("章节", ""))) or ""
@@ -101,6 +99,8 @@ def _parse_scan_vlm_response(
     raw_lines = data.get("lines")
     if not isinstance(raw_lines, list):
         raw_lines = data.get("识别内容") or data.get("content")
+    if not isinstance(raw_lines, (str, list)):
+        return page_no, chapter, [], {"parse_error": "missing_lines"}
     lines: list[str] = []
     if isinstance(raw_lines, list):
         for x in raw_lines:
@@ -117,14 +117,17 @@ def _parse_scan_vlm_response(
 
 def _read_scan_manifest(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = line.strip()
         if not line:
             continue
         try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"识别清单第 {number} 行损坏，请重新识别。") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"识别清单第 {number} 行无效，请重新识别。")
+        rows.append(row)
     return rows
 
 
@@ -173,7 +176,11 @@ def detect_resume_state(out_dir: Path) -> dict[str, Any]:
     """
     out = Path(out_dir)
     man = out / _SCAN_SUBDIR / _SCAN_MANIFEST
+    if (out / 'scan_errors.json').exists():
+        raise ValueError('上次识别跳过了失败图片，请重新选择原图目录处理。')
     man_rows: list[dict[str, Any]] = _read_scan_manifest(man) if man.is_file() else []
+    if man_rows and len(man_rows) != man_rows[0].get("total_pages", len(man_rows)):
+        raise ValueError("上次图片识别未完成，请重新选择原图目录。")
     items: list[dict[str, Any]] = []
     assembled = out / "assembled_questions.json"
     if assembled.is_file():
@@ -189,14 +196,15 @@ def detect_resume_state(out_dir: Path) -> dict[str, Any]:
             ]
     docx = next(iter(sorted(out.glob("*_讲课稿.docx"))), None)
     xlsx = next(iter(sorted(out.glob("*_修正.xlsx"))), None)
-    has_scan, has_assemble = bool(man_rows), bool(items)
+    has_scan = bool(man_rows)
+    has_assemble = bool(items) and not (out / "assemble_errors.json").exists()
     return {
         "resumable": has_scan or has_assemble or docx is not None or xlsx is not None,
         "has_scan": has_scan,
         "n_pages": len(man_rows),
         "has_assemble": has_assemble,
         "n_items": len(items),
-        "has_docx": docx is not None,
+        "has_docx": docx is not None and not (out / "lecture_errors.json").exists(),
         "docx": str(docx) if docx else "",
         "has_xlsx": xlsx is not None,
         "xlsx": str(xlsx) if xlsx else "",
@@ -224,17 +232,16 @@ def build_concatenated_raw_text(pages: list[dict[str, Any]], *, work: Path) -> s
     for row in pages:
         page_no = str(row.get("页码") or "").strip() or "?"
         rel = str(row.get("scan_file") or row.get("structured_file") or "").replace("\\", "/")
-        lines: list[str] = []
-        if rel and ".." not in rel:
-            p = (root / rel).resolve()
-            if p.is_file():
-                try:
-                    doc = json.loads(p.read_text(encoding="utf-8"))
-                    raw = doc.get("lines")
-                    if isinstance(raw, list):
-                        lines = filter_noise_lines([str(x) for x in raw if str(x).strip()])
-                except Exception:  # noqa: BLE001
-                    pass
+        p = (root / rel).resolve()
+        if not rel or not p.is_relative_to(root) or not p.is_file():
+            raise ValueError(f"第 {page_no} 页的识别文件缺失，请重新识别。")
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"第 {page_no} 页的识别文件无法读取，请重新识别。") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("lines"), list):
+            raise ValueError(f"第 {page_no} 页的识别文件格式异常，请重新识别。")
+        lines = filter_noise_lines([str(x) for x in doc["lines"] if str(x).strip()])
         marker = _PAGE_MARKER.format(page=page_no)
         parts.append(marker)
         parts.extend(lines)
@@ -323,23 +330,22 @@ def run_lecture_scan_vlm(
     paused: Callable[[], bool] | None = None,
     on_page_done: Callable[[int, int], None] | None = None,
     recursive: bool = True,
+    routes: ModelRoutes | None = None,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """阶段 1：每张图 VLM 输出页码 + 逐行原文。"""
-    cfg = load_config(config_path)
-    vs = vlm_settings()
-    if not vs.get("api_key"):
+    cfg = load_config(config_path) if options is None else pipeline_config(options)
+    primary, *backups = model_endpoints("vlm", cfg, override=model, routes=routes)
+    if not primary.api_key:
         raise ValueError("未配置 VLM_API_KEY")
     lsc = _scan_cfg(cfg)
     vlm_cfg = dict(lsc.get("vlm") or {})
     pre_cfg = dict(cfg.get("preprocess") or {})
-    if (model or "").strip():
-        m_model = (model or "").strip()
-    else:
-        m_model = resolve_vlm_model(cfg)
+    m_model = primary.model
     temp = float(vlm_cfg.get("temperature", cfg.get("vlm", {}).get("temperature", 0.1)))
     timeout = float(vlm_cfg.get("timeout_seconds", cfg.get("vlm", {}).get("timeout_seconds", 300.0)))
     use_pre = bool(vlm_cfg.get("use_preprocess", True))
-    max_long_edge = int(pre_cfg.get("max_long_edge", 2000) or 2000)
+    max_long_edge = int(pre_cfg.get('max_long_edge', 1000)) if options is not None else int(pre_cfg.get('max_long_edge') or 2000)
 
     root = project_root()
     out = (out_dir or (root / "data" / "out" / "lecture_scan")).resolve()
@@ -349,18 +355,12 @@ def run_lecture_scan_vlm(
         raise FileNotFoundError(f"目录中未找到图片: {input_dir}")
 
     p_sys, p_user = lecture_scan_vlm_prompts()
-    api_key = str(vs.get("api_key"))
-    base_url = vs.get("base_url") or None
     fallback_vlms: list[tuple[int, OpenAICompatClient, str]] = []
-    for number in (1, 2):
-        settings = vlm_fallback_settings(second=number == 2)
-        fallback_key = settings["api_key"]
-        fallback_model = settings["mm_model"]
-        if fallback_key and fallback_model:
-            client = OpenAICompatClient(api_key=fallback_key, base_url=settings["base_url"])
-            fallback_vlms.append((number, client, fallback_model))
-            _log.info("lecture-scan 已配置第 %s 套备用 VLM：%s", number, fallback_model)
-    vlm_route = RouteState()
+    for number, endpoint in enumerate(backups, 1):
+        client = OpenAICompatClient.for_endpoint(endpoint)
+        fallback_vlms.append((number, client, endpoint.model))
+        _log.info("lecture-scan 已配置第 %s 套备用 VLM：%s", number, endpoint.model)
+    vlm_route = RouteState(policy=primary.policy)
     n_img = len(images)
     max_workers = _resolve_scan_vlm_workers(cfg, n_img)
     _log.info(
@@ -375,24 +375,41 @@ def run_lecture_scan_vlm(
     manifest_rows: list[dict[str, Any]] = []
     cancelled = False
     _man_lock = threading.Lock()
-    _pending: dict[int, dict[str, Any]] = {}
+    _pending: dict[int, dict[str, Any] | None] = {}
+    failures: list[str] = []
+    errors_path = out / 'scan_errors.json'
+    skip_bad = vlm_cfg.get('on_error') == 'skip'
     _next_idx = 1
 
-    def _stream_row(idx: int, row: dict[str, Any]) -> None:
+    def _stream_row(idx: int, row: dict[str, Any] | None) -> None:
         nonlocal _next_idx
         with _man_lock:
             _pending[idx] = row
             while _next_idx in _pending:
                 r = _pending.pop(_next_idx)
-                man_f.write(json.dumps(r, ensure_ascii=False) + "\n")
-                man_f.flush()
-                manifest_rows.append(r)
+                if r is None:
+                    failures.append(f'图片「{images[_next_idx - 1].name}」')
+                else:
+                    man_f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    man_f.flush()
+                    manifest_rows.append(r)
                 _next_idx += 1
 
-    with tempfile.TemporaryDirectory(prefix="mm_qbank_lscan_") as tmp:
+    with man_f, tempfile.TemporaryDirectory(prefix="mm_qbank_lscan_") as tmp:
         tdir = Path(tmp)
 
         def _run_one(i: int, img_path: Path) -> tuple[int, dict[str, Any] | None, bool]:
+            try:
+                return _recognize(i, img_path)
+            except Exception as exc:
+                if not skip_bad:
+                    raise
+                if cancel_event is not None and cancel_event.is_set():
+                    return i, None, True
+                _log.error('图片「%s」识别失败，已跳过：%s', img_path.name, exc)
+                return i, None, False
+
+        def _recognize(i: int, img_path: Path) -> tuple[int, dict[str, Any] | None, bool]:
             if cancel_event is not None and cancel_event.is_set():
                 return (i, None, True)
             if wait_unpaused(pause=paused, cancel=cancel_event):
@@ -416,12 +433,12 @@ def run_lecture_scan_vlm(
                 ctyp = content_type(img_path.suffix)
             if cancel_event is not None and cancel_event.is_set():
                 return (i, None, True)
-            cl = OpenAICompatClient(api_key=api_key, base_url=base_url)
+            cl = OpenAICompatClient.for_endpoint(primary)
 
             def _vlm_once(
                 client: OpenAICompatClient, selected_model: str, recognition_tag: str
-            ) -> Callable[[float], tuple[int, str, list[str], dict[str, Any] | None, str]]:
-                def _do(tout: float) -> tuple[int, str, list[str], dict[str, Any] | None, str]:
+            ) -> Callable[[float], tuple[str, str, list[str], dict[str, Any] | None, str]]:
+                def _do(tout: float) -> tuple[str, str, list[str], dict[str, Any] | None, str]:
                     raw_response = client.chat_vision(
                         model=selected_model,
                         system=p_sys,
@@ -434,7 +451,7 @@ def run_lecture_scan_vlm(
                     )
                     parsed_page, parsed_chapter, parsed_lines, parsed_extra = _parse_scan_vlm_response(raw_response)
                     if parsed_extra is not None:
-                        raise ValueError(f"VLM JSON 解析失败: {parsed_extra.get('raw_preview', '')[:500]}")
+                        raise ValueError(f"图片「{img_path.name}」识别结果解析失败，请检查模型返回格式。")
                     return parsed_page, parsed_chapter, parsed_lines, parsed_extra, recognition_tag
 
                 return _do
@@ -451,7 +468,7 @@ def run_lecture_scan_vlm(
                         _vlm_once(
                             client,
                             backup_model,
-                            "lecture_scan_vlm_fallback" if number == 1 else "lecture_scan_vlm_fallback_2",
+                            "lecture_scan_vlm_fallback" if number == 1 else f"lecture_scan_vlm_fallback_{number}",
                         ),
                         f"备用 VLM {number} ({backup_model})",
                     )
@@ -481,6 +498,7 @@ def run_lecture_scan_vlm(
                 "章节标题": chapter,
                 "file_order": i,
                 "line_count": len(lines),
+                "total_pages": n_img,
                 "recognition": recognition,
             }
             if extra:
@@ -493,8 +511,7 @@ def run_lecture_scan_vlm(
                 if row is None and aborted:
                     cancelled = True
                     break
-                if row is not None:
-                    _stream_row(idx, row)
+                _stream_row(idx, row)
                 if on_page_done:
                     on_page_done(i, n_img)
                 if cancel_event is not None and cancel_event.is_set():
@@ -508,7 +525,7 @@ def run_lecture_scan_vlm(
                     idx, row, aborted = fut.result()
                     if row is None and aborted:
                         cancelled = True
-                    elif row is not None:
+                    else:
                         _stream_row(idx, row)
                     done_count += 1
                     if on_page_done:
@@ -517,8 +534,14 @@ def run_lecture_scan_vlm(
                         cancelled = True
                         break
 
-    man_f.close()
+    if failures:
+        errors_path.write_text(json.dumps(failures, ensure_ascii=False), encoding='utf-8')
+        if not manifest_rows and not cancelled:
+            raise LectureStageError('所有图片均识别失败，未生成讲义。', failed_items=failures, failed_pages=len(failures))
+    elif not cancelled:
+        errors_path.unlink(missing_ok=True)
     return {
+        'failed_items': failures, 'failed_pages': len(failures), 'partial': bool(failures),
         "n_pages": len(manifest_rows),
         "manifest": str(man_path),
         "out_dir": str(out),
@@ -564,10 +587,10 @@ def _window_assemble_user_prompt(
 
 def dedup_assemble_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """跨窗口安全网：按 题号+题目类型 去重，重复时保留 问题 更长（更完整）的一条。"""
-    best: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
+    best: dict[tuple[str,str], dict[str, Any]] = {}
+    order: list[tuple[str,str]] = []
     for it in items:
-        key = aggregate_bucket_key(str(it.get("题号") or ""), str(it.get("题目类型") or ""))
+        key = (str(it.get('章节标题') or ''), aggregate_bucket_key(str(it.get("题号") or ""), str(it.get("题目类型") or "")))
         if key not in best:
             best[key] = it
             order.append(key)
@@ -585,26 +608,26 @@ def run_lecture_scan_assemble(
     cancel_event: threading.Event | None = None,
     paused: Callable[[], bool] | None = None,
     on_window_done: Callable[[int, int], None] | None = None,
+    page_chapters: list[str] | None = None,
+    routes: ModelRoutes | None = None,
+    on_stage: StageCallback | None = None,
+    options: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """阶段 3：LLM 滑窗拆题——每窗口输入「主页+补充页」，输出主页开始的完整题目。"""
-    cfg = load_config(config_path)
-    tl = llm_text_settings()
-    if not tl.get("api_key"):
+    """阶段 2：LLM 滑窗拆题——每窗口输入「主页+补充页」，输出主页开始的完整题目。"""
+    cfg = load_config(config_path) if options is None else pipeline_config(options)
+    primary, *backups = model_endpoints("llm", cfg, override=model, routes=routes)
+    if not primary.api_key:
         raise ValueError("未配置 LLM_API_KEY")
     lsc = _scan_cfg(cfg)
     acfg = dict(lsc.get("assemble") or {})
-    text_model = resolve_llm_model(cfg, override=model)
+    text_model = primary.model
     fallback_llms: list[tuple[OpenAICompatClient, str, str]] = []
-    for number in (1, 2):
-        settings = llm_text_fallback_settings(second=number == 2)
-        fallback_key = settings["api_key"]
-        fallback_model = settings["text_model"]
-        if fallback_key and fallback_model:
-            client = OpenAICompatClient(api_key=fallback_key, base_url=settings["base_url"])
-            name = f"备用 LLM {number} ({fallback_model})"
-            fallback_llms.append((client, fallback_model, name))
-            _log.info("assemble 已配置 %s", name)
-    asm_route = RouteState()
+    for number, endpoint in enumerate(backups, 1):
+        client = OpenAICompatClient.for_endpoint(endpoint)
+        name = f"备用 LLM {number} ({endpoint.model})"
+        fallback_llms.append((client, endpoint.model, name))
+        _log.info("assemble 已配置 %s", name)
+    asm_route = RouteState(policy=primary.policy)
     temp = float(acfg.get("temperature", 0.2))
     timeout = float(acfg.get("timeout_seconds", 300.0))
     supplement_pages = max(1, int(acfg.get("supplement_pages", 1) or 1))
@@ -614,6 +637,8 @@ def run_lecture_scan_assemble(
         raise ValueError("拼接原文为空，无法拆题")
     windows = build_window_batches(pages, supplement_pages=supplement_pages)
     n_win = len(windows)
+    if on_stage:
+        on_stage("assemble", {"pages": len(pages), "windows": n_win})
     max_workers = cap_workers(n_win, acfg.get("max_workers", 4))
     _log.info(
         "scan 阶段2 LLM 拆题：滑窗模式，共 %s 页 → %s 个窗口（主页+%s 补充页），并行 max_workers=%s",
@@ -622,7 +647,7 @@ def run_lecture_scan_assemble(
         supplement_pages,
         max_workers,
     )
-    cl = OpenAICompatClient(api_key=str(tl.get("api_key")), base_url=tl.get("base_url") or None)
+    cl = OpenAICompatClient.for_endpoint(primary)
 
     results: dict[int, list[dict[str, Any]]] = {}
     errors: dict[int, str] = {}
@@ -668,32 +693,51 @@ def run_lecture_scan_assemble(
                 len(results[idx]),
             )
         except Exception as exc:  # noqa: BLE001
-            errors[idx] = str(exc)
-            _log.error("assemble 窗口 %s/%s（主页 %s）失败：%s", idx + 1, n_win, win[0][0], exc)
+            message = str(exc)
+            for endpoint in (primary, *backups):
+                if endpoint.api_key:
+                    message = message.replace(endpoint.api_key, "[已隐藏]")
+            errors[idx] = message
+            _log.error("assemble 窗口 %s/%s（主页 %s）失败：%s", idx + 1, n_win, win[0][0], message)
+
+    def _progress(done: int) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            return
         if on_window_done:
-            on_window_done(idx + 1, n_win)
+            on_window_done(done, n_win)
+        if on_stage:
+            on_stage("assemble_progress", {"done": done, "total": n_win})
 
     if max_workers <= 1:
         for idx, win in windows:
             _run_window(idx, win)
+            _progress(idx + 1)
             if cancel_event is not None and cancel_event.is_set():
                 break
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
             futs = [ex.submit(_run_window, idx, win) for idx, win in windows]
-            for fut in as_completed(futs):
+            for done, fut in enumerate(as_completed(futs), 1):
                 fut.result()
+                _progress(done)
 
     if cancel_event is not None and cancel_event.is_set():
-        raise ValueError("assemble 拆题已被用户取消")
+        raise _AssemblyCancelled("拆题已被用户取消")
 
-    items = dedup_assemble_items(
-        [it for idx in range(n_win) for it in results.get(idx, [])]
-    )
+    if page_chapters and len(page_chapters) == n_win:
+        chapter = ''
+        for idx, title in enumerate(page_chapters):
+            chapter = title.strip() or chapter
+            if chapter:
+                for item in results.get(idx, []):
+                    item['章节标题'] = chapter
+    items = [it for idx in range(n_win) for it in results.get(idx, [])]
+    if acfg.get('dedup', True):
+        items = dedup_assemble_items(items)
     out_path = (out_dir / "assembled_questions.json").resolve()
     out_path.write_text(json.dumps({"items": items}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    errors_path = out_dir / "assemble_errors.json"
     if errors:
-        errors_path = (out_dir / "assemble_errors.json").resolve()
         errors_path.write_text(
             json.dumps(
                 {
@@ -710,13 +754,17 @@ def run_lecture_scan_assemble(
             + "\n",
             encoding="utf-8",
         )
-        failed = "；".join(f"窗口{idx + 1}: {msg}" for idx, msg in sorted(errors.items()))
-        _log.warning(
-            "assemble 拆题有 %s/%s 个窗口失败，已继续导出其余题目：%s",
-            len(errors),
-            n_win,
-            failed,
-        )
+        if not items or not acfg.get('allow_partial', True):
+            reason = '未提取到有效题目' if not items else '已按设置停止生成讲义'
+            raise LectureStageError(
+                f"拆题失败，{len(errors)}/{n_win} 个窗口出错，{reason}。",
+                n_pages=len(pages), n_questions=len(items), failed_windows=len(errors),
+                failed_items=[f"拆题窗口 {idx + 1}" for idx in sorted(errors)],
+                assemble_errors=str(errors_path),
+            )
+        _log.warning("拆题有 %s/%s 个窗口失败，已保留其余题目。", len(errors), n_win)
+    else:
+        errors_path.unlink(missing_ok=True)
     _log.info("lecture-scan assemble: %s 道题 -> %s", len(items), out_path)
     return items
 
@@ -734,6 +782,7 @@ def _items_to_refined_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "修正状态": "否",
                 "原问题": q,
                 "原解析": "",
+                **({'章节标题':it['章节标题']} if it.get('章节标题') else {}),
                 "问题": q,
                 "解析": "",
             }
@@ -760,6 +809,9 @@ def _run_scan_assemble_core(
     write_assembled_xlsx: bool = True,
     resume: bool = False,
     recursive: bool = True,
+    routes: ModelRoutes | None = None,
+    on_stage: StageCallback | None = None,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """VLM 扫描 → 按页码拼接 → LLM 拆题（两分支共用）。
 
@@ -768,8 +820,12 @@ def _run_scan_assemble_core(
     """
     state = detect_resume_state(out) if resume else {}
     man_path = (out / _SCAN_SUBDIR / _SCAN_MANIFEST).resolve()
+    if wait_unpaused(pause=paused, cancel=cancel_event):
+        return {"cancelled": True, "stage": "vlm_cancelled", "n_pages": 0, "out_dir": str(out)}
     if resume and state.get("has_scan") and man_path.is_file():
         rows = _read_scan_manifest(man_path)
+        if on_stage:
+            on_stage("resume", {"text": f"已识别 {len(rows)} 页，跳过图片识别。"})
         _log.info("断点续跑：检测到已有 VLM 识别结果（%s 页），跳过阶段1", len(rows))
         vlm_sum: dict[str, Any] = {
             "n_pages": len(rows),
@@ -792,6 +848,8 @@ def _run_scan_assemble_core(
             paused=paused,
             on_page_done=on_vlm_page_done,
             recursive=recursive,
+            routes=routes,
+            options=options,
         )
         if vlm_sum.get("cancelled"):
             return {**vlm_sum, "stage": "vlm_cancelled", "items": [], "refined_rows": []}
@@ -806,19 +864,33 @@ def _run_scan_assemble_core(
     raw_path = (out / "assembled_raw.txt").resolve()
     raw_path.write_text(raw_text, encoding="utf-8")
 
+    if wait_unpaused(pause=paused, cancel=cancel_event):
+        return {**vlm_sum, "cancelled": True, "stage": "assemble_cancelled"}
     if resume and state.get("has_assemble"):
         items = list(state.get("items") or [])
+        if on_stage:
+            on_stage("resume", {"text": f"已提取 {len(items)} 道题，跳过题目拆分。"})
         _log.info("断点续跑：检测到已有拆题结果（%s 题），跳过阶段2", len(items))
     else:
-        _log.info("scan 阶段2 LLM 拆题：滑窗拆题（%s 字符，%s 页）", len(raw_text), raw_text.count(_PAGE_MARKER.format(page="").rstrip()))
-        items = run_lecture_scan_assemble(
-            raw_text=raw_text,
-            out_dir=out,
-            config_path=config_path,
-            model=assemble_model,
-            cancel_event=cancel_event,
-            paused=paused,
-        )
+        try:
+            items = run_lecture_scan_assemble(
+                raw_text=raw_text,
+                page_chapters=[str(r.get('章节标题') or '') for r in sorted_pages] if options is not None else None,
+                out_dir=out,
+                config_path=config_path,
+                model=assemble_model,
+                cancel_event=cancel_event,
+                paused=paused,
+                routes=routes,
+                on_stage=on_stage,
+                options=options,
+            )
+        except LectureStageError as exc:
+            exc.summary['failed_items'] = vlm_sum.get('failed_items', []) + exc.summary['failed_items']
+            exc.summary['failed_pages'] = vlm_sum.get('failed_pages', 0)
+            raise
+        except _AssemblyCancelled:
+            return {**vlm_sum, "cancelled": True, "stage": "assemble_cancelled"}
     if on_assemble_done:
         on_assemble_done()
 
@@ -833,12 +905,20 @@ def _run_scan_assemble_core(
             include_lecture_content=False,
         )
         assembled_xlsx = str(xlsx_path)
+    errors_path = out / "assemble_errors.json"
+    failures = []
+    if errors_path.is_file():
+        failures = json.loads(errors_path.read_text(encoding="utf-8"))["failed_windows"]
     return {
         **vlm_sum,
         "raw_text_file": str(raw_path),
         "n_questions": len(items),
+        "assemble_resumed": bool(state.get("has_assemble")),
         "assembled_json": str(out / "assembled_questions.json"),
-        "assemble_errors": str(out / "assemble_errors.json") if (out / "assemble_errors.json").is_file() else "",
+        "assemble_errors": str(errors_path) if failures else "",
+        "failed_windows": len(failures),
+        "failed_items": vlm_sum.get('failed_items', []) + [f"拆题窗口 {failure['window']}" for failure in failures],
+        "partial": bool(failures or vlm_sum.get('failed_pages')),
         "assembled_xlsx": assembled_xlsx,
         "章节标题": chapter_title,
         "items": items,
@@ -880,7 +960,7 @@ def run_correction_scan_pipeline(
         resume=resume,
     )
     if core.get("cancelled") or core.get("stage") == "vlm_cancelled":
-        return {**core, "stage": "vlm_cancelled"}
+        return core
 
     refined_rows = core.get("refined_rows") or []
     chapter_title = str(core.get("章节标题") or "")
@@ -935,6 +1015,10 @@ def run_lecture_scan_pipeline(
     on_lecture_progress: Callable[[int, int], None] | None = None,
     resume: bool = False,
     recursive: bool = True,
+    routes: ModelRoutes | None = None,
+    on_stage: StageCallback | None = None,
+    options: dict[str, Any] | None = None,
+    lecture_routes: ModelRoutes | None = None,
 ) -> dict[str, Any]:
     """
     教师讲解独立分支：VLM 逐页扫描 → 按页码拼接 → LLM 拆题 → 单题讲课内容 → Word。
@@ -944,6 +1028,8 @@ def run_lecture_scan_pipeline(
     out = (out_dir or (root / "data" / "out" / "lecture_scan")).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
+    if options is not None:
+        options = deepcopy(options)
     core = _run_scan_assemble_core(
         input_dir=input_dir,
         out=out,
@@ -957,22 +1043,43 @@ def run_lecture_scan_pipeline(
         write_assembled_xlsx=False,
         resume=resume,
         recursive=recursive,
+        routes=routes,
+        on_stage=on_stage,
+        options=options,
     )
+    core = {"n_pages": 0, "n_questions": 0, "failed_windows": 0, "failed_questions": 0,
+            "failed_items": [], "partial": False, **core}
     if core.get("cancelled") or core.get("stage") == "vlm_cancelled":
         return core
+    if wait_unpaused(pause=paused, cancel=cancel_event):
+        return {**core, "cancelled": True, "stage": "lecture_cancelled"}
 
     items = core.get("items") or []
     refined_rows = core.get("refined_rows") or []
     chapter_title = str(core.get("章节标题") or "")
 
     lc_summary: dict[str, Any] | None = None
-    docx_path = lecture_scan_handout_docx_path(out, chapter_title)
-    if resume and docx_path.is_file() and docx_path.stat().st_size > 0:
-        _log.info("断点续跑：检测到已有讲义 Word %s，跳过阶段3", docx_path.name)
-        lc_summary = {"out_docx": str(docx_path), "n_pending": 0, "resumed": True}
+    if options is None:
+        docx_path = lecture_scan_handout_docx_path(out, chapter_title)
+        expected = [docx_path]
+    else:
+        from mm_qbank.desktop_export import handout_path
+
+        docx_path = handout_path(out, chapter_title, options)
+        expected = [docx_path.with_suffix('.' + fmt) for fmt in ('docx', 'xlsx', 'csv', 'txt')
+                    if options.get('storage.' + fmt, fmt == 'docx')]
+    lecture_errors = out / "lecture_errors.json"
+    if (core.get("assemble_resumed") and expected and all(p.is_file() and p.stat().st_size > 0 for p in expected)
+            and not lecture_errors.is_file()):
+        if on_stage:
+            on_stage("resume", {"text": f"已有讲义「{expected[0].name}」，跳过讲义生成。"})
+        _log.info("断点续跑：已有完整讲义 %s，跳过阶段3", expected[0].name)
+        lc_summary = {**export_paths([str(p) for p in expected]), "n_pending": 0, "resumed": True}
     elif not skip_lecture_content:
         if items:
-            cfg = load_config(config_path)
+            if on_stage:
+                on_stage("lecture", {"questions": len(items)})
+            cfg = load_config(config_path) if options is None else pipeline_config(options)
             lc_workers = _resolve_scan_lecture_workers(cfg, len(items))
             _log.info(
                 "lecture-scan 阶段3 讲课内容：%s 道题，并行 max_workers=%s（拆题完成后启动）",
@@ -980,26 +1087,46 @@ def run_lecture_scan_pipeline(
                 lc_workers,
             )
             if chapter_title:
-                _log.info("lecture-scan 讲义 Word：%s（章节标题=%s）", docx_path.name, chapter_title)
-            lc_summary = run_lecture_content_on_refined_rows(
-                refined_rows,
-                out_docx=docx_path,
-                write_stream_csv=False,
-                write_xlsx=False,
-                write_jsonl=False,
-                config_path=config_path,
-                model=lecture_model,
-                max_workers=lc_workers,
-                on_progress=on_lecture_progress,
-            )
+                _log.info("lecture-scan 导出讲义：%s（章节标题=%s）", '、'.join(p.name for p in expected), chapter_title)
+            try:
+                lc_summary = run_lecture_content_on_refined_rows(
+                    refined_rows,
+                    out_docx=docx_path,
+                    write_stream_csv=False,
+                    write_xlsx=False,
+                    write_jsonl=False,
+                    config_path=config_path,
+                    model=lecture_model,
+                    max_workers=lc_workers,
+                    on_progress=on_lecture_progress,
+                    routes=lecture_routes or routes,
+                    options=options,
+                    cancel_event=cancel_event,
+                    paused=paused,
+                )
+            except LectureStageError as exc:
+                exc.summary.update(n_pages=core["n_pages"], failed_windows=core["failed_windows"],
+                                   failed_pages=core.get('failed_pages', 0),
+                                   failed_items=core["failed_items"] + exc.summary["failed_items"])
+                lecture_errors.write_text(json.dumps(exc.summary["failed_items"], ensure_ascii=False), encoding="utf-8")
+                raise
+            core["failed_questions"] = lc_summary.get("failed_questions", 0)
+            core["failed_items"] += lc_summary.get("failed_items", [])
+            core["partial"] = bool(core["failed_items"])
+            if lc_summary.get("cancelled"):
+                return {**core, "cancelled": True, "stage": "lecture_cancelled", "lecture_content": lc_summary}
+            if core["failed_questions"]:
+                lecture_errors.write_text(json.dumps(lc_summary["failed_items"], ensure_ascii=False), encoding="utf-8")
+            else:
+                lecture_errors.unlink(missing_ok=True)
         else:
-            write_lecture_handout_docx(docx_path, [])
-            lc_summary = {"n_pending": 0, "out_docx": str(docx_path)}
-            _log.warning("assemble 未得到题目，已生成空讲义 Word：%s", docx_path)
+            raise LectureStageError("未提取到有效题目，未导出空讲义。", n_pages=core["n_pages"],
+                                    failed_items=core['failed_items'], failed_pages=core.get('failed_pages', 0))
 
     return {
         **core,
         "lecture_content": lc_summary,
         "out_docx": str(lc_summary.get("out_docx", "")) if lc_summary else "",
-        "stage": "complete",
+        **(export_paths((lc_summary or {}).get('outputs', [])) if options is not None else {}),
+        "stage": "partial" if core["partial"] else "complete",
     }

@@ -4,18 +4,14 @@ import csv
 import json
 import logging
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, cast
 
-from mm_qbank.config import (
-    llm_text_fallback_settings,
-    llm_text_settings,
-    load_config,
-    resolve_llm_model,
-)
+from mm_qbank.config import ModelEndpoint, ModelRoutes, load_config, model_endpoints
 from mm_qbank.io.docx_out import write_lecture_handout_docx
 from mm_qbank.io.result_row_qa import qa_from_export_row
 from mm_qbank.io.xlsx_out import write_refined_rows_to_xlsx
@@ -23,6 +19,7 @@ from mm_qbank.io.xlsx_lecture import read_result_xlsx, write_lecture_tips_xlsx
 from mm_qbank.llm.client import OpenAICompatClient
 from mm_qbank.llm.failover import RouteState, call_with_failover_timeout
 from mm_qbank.llm.jsonutil import parse_json_object
+from mm_qbank.pipeline.scan_common import wait_unpaused
 from mm_qbank.pipeline.vlm_merge import row_aggregate_key
 from mm_qbank.prompts_loader import (
     lecture_content_repair_prompts,
@@ -37,19 +34,44 @@ _STREAM_BY_TIHAO: tuple[str, ...] = ("题号", "题目类型", "要点", "讲课
 _STREAM_BY_ROW: tuple[str, ...] = ("行号", "题号", "要点", "讲课内容")
 
 
-def _fallback_clients(web_search: bool) -> list[tuple[OpenAICompatClient, str, str]]:
-    fallbacks: list[tuple[OpenAICompatClient, str, str]] = []
-    for number in (1, 2):
-        settings = llm_text_fallback_settings(second=number == 2)
-        api_key = settings["api_key"]
-        model = settings["text_model"]
-        if not api_key or not model:
+class LectureStageError(RuntimeError):
+    """整阶段失败时保留可供任务汇总的计数。"""
+
+    def __init__(self, message: str, **summary: Any) -> None:
+        super().__init__(message)
+        self.summary = {"n_pages": 0, "n_questions": 0, "failed_windows": 0, "failed_questions": 0,
+                        "failed_items": [], "partial": False, **summary}
+
+
+def pipeline_config(options: dict[str, Any]) -> dict[str, Any]:
+    """把桌面任务的点分键还原为 YAML 结构，不触发磁盘读取或环境变量重载。"""
+    cfg: dict[str, Any] = {}
+    for key, value in options.items():
+        if not key.startswith(('preprocess.', 'lecture_scan.', 'lecture_content.', 'refine.')):
             continue
-        base_url = settings["base_url"]
+        *parents, field = key.split('.')
+        group = cfg
+        for name in parents:
+            group = group.setdefault(name, {})
+        group[field] = value
+    return cfg
+
+
+def export_paths(paths: list[str]) -> dict[str, Any]:
+    result = {f'out_{kind}': '' for kind in ('docx', 'xlsx', 'csv', 'txt')}
+    for path in paths:
+        result['out_' + Path(path).suffix.lower().lstrip('.')] = str(path)
+    return {**result, 'outputs': [str(p) for p in paths]}
+
+
+def _fallback_clients(web_search: bool, backups: list[ModelEndpoint]) -> list[tuple[OpenAICompatClient, str, str]]:
+    fallbacks: list[tuple[OpenAICompatClient, str, str]] = []
+    for number, endpoint in enumerate(backups, 1):
+        model, base_url = endpoint.model, endpoint.base_url
         headers = None
         if web_search and "dashscope" in (base_url or "").lower():
             headers = {"X-DashScope-Enable-Internet-Search": "enable"}
-        client = OpenAICompatClient(api_key=api_key, base_url=base_url, default_headers=headers)
+        client = OpenAICompatClient.for_endpoint(endpoint, default_headers=headers)
         name = f"备用 LLM {number} ({model})"
         fallbacks.append((client, model, name))
         _log.info("lecture-content 已配置 %s", name)
@@ -88,7 +110,7 @@ def _build_lc_by_bucket_from_parsed(
     """LLM ``items`` 与输入 chunk 逐条同序对应，用输入行的聚合键写入。"""
     by_out: dict[str, tuple[str, str]] = {}
     for row, it in zip(chunk, parsed):
-        bk = row_aggregate_key(row)
+        bk = _bucket_key(row)
         if not bk:
             continue
         by_out[bk] = (
@@ -96,6 +118,20 @@ def _build_lc_by_bucket_from_parsed(
             str(it.get("讲课内容", "") or "").strip(),
         )
     return by_out
+
+
+def _bucket_key(row: dict[str, Any]) -> str:
+    """各章题号都从 1 开始时，题号+题型不足以区分，故带上章节。"""
+    bk = row_aggregate_key(row)
+    if not bk:
+        return ""
+    chapter = str(row.get("章节标题") or row.get("章节") or "").strip()
+    return f"§{chapter}§{bk}" if chapter else bk
+
+
+def _lc_of(mapping: dict[str, tuple[str, str]], row: dict[str, Any]) -> tuple[str, str]:
+    """先按章节键查找；没有章节或旧版无章节记录时退回题号+题型。"""
+    return mapping.get(_bucket_key(row)) or mapping.get(row_aggregate_key(row)) or ("", "")
 
 
 def _parse_items_json(raw: str) -> list[dict[str, Any]]:
@@ -245,8 +281,7 @@ def _merge_lc_into_refined_rows(
     rows: list[dict[str, Any]], by_bucket: dict[str, tuple[str, str]]
 ) -> None:
     for row in rows:
-        bk = row_aggregate_key(row)
-        pt, lc = by_bucket.get(bk, ("", ""))
+        pt, lc = _lc_of(by_bucket, row)
         row["要点"] = pt
         row["讲课内容"] = lc
 
@@ -289,21 +324,25 @@ def run_lecture_content_on_refined_rows(
     model: str | None = None,
     max_workers: int | None = None,
     on_progress: Any | None = None,
+    routes: ModelRoutes | None = None,
+    cancel_event: Event | None = None,
+    paused: Callable[[], bool] | None = None,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     对已拆题行列表生成「要点」「讲课内容」，并写入讲义 Word。
 
     默认另存 xlsx 与流式 CSV（按题号断点续跑）。``write_*=False`` 时仅保留 docx 等所需产物。
     """
-    cfg = load_config(config_path)
-    tl = llm_text_settings()
-    if not tl.get("api_key"):
+    cfg = load_config(config_path) if options is None else pipeline_config(options)
+    primary, *backups = model_endpoints("llm", cfg, override=model, routes=routes)
+    if not primary.api_key:
         raise ValueError("未配置 LLM_API_KEY：请在 .env 中设置 LLM_BASE_URL 与 LLM_API_KEY")
 
     lcfg = dict(cfg.get("lecture_content") or {})
     rcfg = dict(cfg.get("refine") or {})
     include_lecture_tips = False
-    text_model = resolve_llm_model(cfg, override=model)
+    text_model = primary.model
     web_search = bool(lcfg.get("web_search", False))
     temp = float(lcfg.get("temperature", 0.4))
     timeout = float(
@@ -311,12 +350,12 @@ def run_lecture_content_on_refined_rows(
     )
 
     default_headers: dict[str, str] | None = None
-    burl = (tl.get("base_url") or "") or ""
+    burl = primary.base_url or ""
     if web_search and "dashscope" in burl.lower():
         default_headers = {"X-DashScope-Enable-Internet-Search": "enable"}
 
-    fallback_llms = _fallback_clients(web_search)
-    route_state = RouteState()
+    fallback_llms = _fallback_clients(web_search, backups)
+    route_state = RouteState(policy=primary.policy)
 
     xout = out_xlsx.resolve() if out_xlsx is not None else None
     if out_docx is not None:
@@ -352,7 +391,7 @@ def run_lecture_content_on_refined_rows(
         by_bucket = _load_lc_map_from_tihao_csv(cout)
 
     for row in rows:
-        bk = row_aggregate_key(row)
+        bk = _bucket_key(row)
         if not bk:
             continue
         if bk in by_bucket:
@@ -364,15 +403,15 @@ def run_lecture_content_on_refined_rows(
 
     work: list[dict[str, Any]] = []
     for row in rows:
-        bk = row_aggregate_key(row)
+        bk = _bucket_key(row)
         th = str(row.get("题号") or "").strip()
         _, q, a = qa_from_export_row(row)
         if not bk and not (q or a):
             continue
-        if bk and bk in complete_buckets:
+        if bk and (bk in complete_buckets or row_aggregate_key(row) in complete_buckets):
             continue
         if bk:
-            pt0, lc0 = by_bucket.get(bk, ("", ""))
+            pt0, lc0 = _lc_of(by_bucket, row)
             if pt0.strip() and lc0.strip():
                 continue
         if not (q or a):
@@ -382,6 +421,7 @@ def run_lecture_content_on_refined_rows(
     lsys = lecture_content_system()
     total = len(work)
     flat_log: list[dict[str, Any]] = []
+    failures: dict[int, str] = {}
     n_batches = 0
     max_rw = 0
 
@@ -407,8 +447,7 @@ def run_lecture_content_on_refined_rows(
         prog_lock = Lock()
         n_done = 0
 
-        def _one_batch(bix: int, st: int, ed: int) -> None:
-            nonlocal n_done
+        def _generate(bix: int, st: int, ed: int) -> None:
             chunk = work[st:ed]
             items: list[dict[str, str]] = []
             for row in chunk:
@@ -418,11 +457,7 @@ def run_lecture_content_on_refined_rows(
                 if qt:
                     rec["题目类型"] = qt
                 items.append(rec)
-            c = OpenAICompatClient(
-                api_key=str(tl.get("api_key")),
-                base_url=tl.get("base_url") or None,
-                default_headers=default_headers,
-            )
+            c = OpenAICompatClient.for_endpoint(primary, default_headers=default_headers)
             up = lecture_content_user_payload_by_tihao(
                 batch_id=f"{dout.name} #{bix}/{n_batches}",
                 items=items,
@@ -444,15 +479,26 @@ def run_lecture_content_on_refined_rows(
             try:
                 parsed = _parse_items_json(content)
             except json.JSONDecodeError as e:
-                invalid_dir = dout.parent / "lecture_content_invalid_json"
-                invalid_dir.mkdir(parents=True, exist_ok=True)
-                invalid_path = invalid_dir / f"batch_{bix:04d}.txt"
-                invalid_path.write_text(content, encoding="utf-8")
+                if wait_unpaused(pause=paused, cancel=cancel_event):
+                    return
+                saved = ''
+                if options is None or options.get('storage.keep_invalid', True):
+                    invalid_dir = dout.parent / 'lecture_content_invalid_json'
+                    invalid_dir.mkdir(parents=True, exist_ok=True)
+                    invalid_path = invalid_dir / f'batch_{bix:04d}.txt'
+                    safe_content = content
+                    for endpoint in (primary, *backups):
+                        if endpoint.api_key:
+                            safe_content = safe_content.replace(endpoint.api_key, '[已隐藏]')
+                    invalid_path.write_text(safe_content, encoding='utf-8')
+                    saved = f'，原始回复已保存至 {invalid_path}'
+                if not lcfg.get('repair_json', True):
+                    raise ValueError(f'JSON 解析失败，自动修复已关闭{saved}') from e
                 _log.warning(
-                    "lecture-content batch=%s/%s JSON 解析失败，原始回复已保存至 %s；尝试调用 LLM 修复: %s",
+                    "lecture-content batch=%s/%s JSON 解析失败%s；尝试调用 LLM 修复: %s",
                     bix,
                     n_batches,
-                    invalid_path,
+                    saved,
                     e,
                 )
                 sys_p, usr_p = lecture_content_repair_prompts(raw=content)
@@ -471,96 +517,77 @@ def run_lecture_content_on_refined_rows(
                         for client, backup_model, name in fallback_llms
                     ],
                 )
-                try:
-                    parsed = _parse_items_json(repaired)
-                    content = repaired
+                parsed = _parse_items_json(repaired)
+                if parsed and all(item.get("要点") and item.get("讲课内容") for item in parsed):
                     _log.info("lecture-content batch=%s/%s JSON 修复成功", bix, n_batches)
-                except json.JSONDecodeError as e2:
-                    _log.warning(
-                        "lecture-content batch=%s/%s JSON 修复仍失败，整段原始回复写入「讲课内容」（要点留空）: %s",
-                        bix,
-                        n_batches,
-                        e2,
-                    )
-                    parsed = None
 
-            flat_csv: list[dict[str, Any]]
-            if parsed is None:
-                raw_lc = content.strip()
-                flat_csv = []
-                for row in chunk:
-                    th, _, _ = qa_from_export_row(row)
-                    qt = str(row.get("题目类型") or "").strip()
-                    flat_csv.append(
-                        {
-                            "题号": th,
-                            "题目类型": qt or "未知",
-                            "要点": "",
-                            "讲课内容": raw_lc,
-                        }
-                    )
-            else:
-                by_out = _build_lc_by_bucket_from_parsed(parsed, chunk)
-                if len(chunk) == len(items) and len(parsed) < len(items):
-                    _log.warning("batch %s: 返回条数=%s 少于输入=%s", bix, len(parsed), len(items))
-
-                flat_csv = []
-                for row in chunk:
-                    th, _, _ = qa_from_export_row(row)
-                    pt, lc = by_out.get(row_aggregate_key(row), ("", ""))
-                    qt = str(row.get("题目类型") or "").strip()
-                    flat_csv.append(
-                        {
-                            "题号": th,
-                            "题目类型": qt or "未知",
-                            "要点": pt,
-                            "讲课内容": lc,
-                        }
-                    )
+            by_out = _build_lc_by_bucket_from_parsed(parsed, chunk)
+            flat_csv = []
+            for row in chunk:
+                th, _, _ = qa_from_export_row(row)
+                pt, lc = _lc_of(by_out, row)
+                if not pt or not lc:
+                    raise ValueError("模型未返回完整的要点和讲课内容")
+                flat_csv.append({"题号": th, "题目类型": row.get("题目类型") or "未知", "要点": pt, "讲课内容": lc})
             if cout is not None:
                 try:
                     with csv_lock:
                         append_lecture_content_tihao_csv(cout, flat_csv)
                 except Exception as e:  # noqa: BLE001
                     _log.warning("写讲课内容 CSV 失败: %s", e)
+            with prog_lock:
+                if options is not None and not options.get('lecture_scan.assemble.dedup', True):
+                    # 关闭去重时题号和题型可能相同，必须依输入行回填，避免互相覆盖。
+                    for row, rec in zip(chunk, flat_csv):
+                        row['要点'], row['讲课内容'] = rec['要点'], rec['讲课内容']
                 else:
-                    for rec in flat_csv:
-                        bk = row_aggregate_key(rec)
-                        if bk:
-                            ptk = str(rec.get("要点", "") or "").strip()
-                            ltk = str(rec.get("讲课内容", "") or "").strip()
-                            by_bucket[bk] = (ptk, ltk)
-                            if ptk and ltk:
-                                complete_buckets.add(bk)
-            else:
-                for rec in flat_csv:
-                    bk = row_aggregate_key(rec)
-                    if bk:
-                        ptk = str(rec.get("要点", "") or "").strip()
-                        ltk = str(rec.get("讲课内容", "") or "").strip()
-                        by_bucket[bk] = (ptk, ltk)
-            if flat_csv:
-                for _ in flat_csv:
-                    with prog_lock:
-                        n_done += 1
-                    if on_progress is not None:
-                        try:
-                            on_progress(n_done, total)
-                        except Exception:  # noqa: BLE001
-                            pass
-                for r in flat_csv:
-                    flat_log.append(cast(dict[str, Any], r))
+                    by_bucket.update(by_out)
+                flat_log.extend(flat_csv)
+
+        def _one_batch(bix: int, st: int, ed: int) -> None:
+            nonlocal n_done
+            if wait_unpaused(pause=paused, cancel=cancel_event):
+                return
+            try:
+                _generate(bix, st, ed)
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                number = str(work[st].get("题号") or bix)[:32]
+                with prog_lock:
+                    failures[st] = f"第 {number} 题"
+                _log.error("第 %s 题生成讲义失败：%s", number, exc)
+            with prog_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                n_done += ed - st
+                if on_progress is not None:
+                    try:
+                        on_progress(n_done, total)
+                    except Exception:
+                        _log.warning("无法更新讲义生成进度。")
 
         if max_rw <= 1 or n_batches <= 1:
             for bix, st, ed in batches:
                 _one_batch(bix, st, ed)
+                if cancel_event is not None and cancel_event.is_set():
+                    break
         else:
             with ThreadPoolExecutor(max_workers=max_rw) as ex:
                 futs = [ex.submit(_one_batch, bix, st, ed) for bix, st, ed in batches]
                 for f in as_completed(futs):
                     f.result()
 
-    _merge_lc_into_refined_rows(rows, by_bucket)
+    failed_items = [failures[i] for i in sorted(failures)]
+    stats = {"failed_questions": len(failed_items), "failed_items": failed_items}
+    if wait_unpaused(pause=paused, cancel=cancel_event):
+        return {**stats, "n_pending": total, "out_docx": "", "cancelled": True}
+    if rows and len(failures) == len(rows):
+        raise LectureStageError("所有题目均未生成讲课内容，未导出空讲义。", n_questions=len(rows), **stats)
+    if options is None or options.get('lecture_scan.assemble.dedup', True):
+        _merge_lc_into_refined_rows(rows, by_bucket)
+    for i in failures:
+        work[i]["讲课内容"] = "【本题生成失败，请重新处理】"
     if jout is not None:
         jout.parent.mkdir(parents=True, exist_ok=True)
         j_full: list[dict[str, Any]] = []
@@ -584,8 +611,16 @@ def run_lecture_content_on_refined_rows(
             include_lecture_tips=include_lecture_tips,
             include_lecture_content=True,
         )
-    write_lecture_handout_docx(dout, rows)
+    extra: dict[str, Any] = {}
+    if options is None:
+        write_lecture_handout_docx(dout, rows)
+    else:
+        from mm_qbank.desktop_export import export_lecture
+
+        extra = export_paths(export_lecture(dout, rows, options))
     return {
+        **stats,
+        "partial": bool(failed_items),
         "n_pending": total,
         "n_stream_rows": len(flat_log),
         "n_batches": n_batches,
@@ -596,6 +631,7 @@ def run_lecture_content_on_refined_rows(
         "out_jsonl": str(jout) if jout is not None else "",
         "model": text_model,
         "web_search": web_search,
+        **extra,
     }
 
 
@@ -612,13 +648,13 @@ def run_lecture_content_from_xlsx(
 ) -> dict[str, Any]:
     """从结果 xlsx 批注「要点」「讲课内容」，另存 xlsx + 讲义 docx（流式 CSV 按行号续跑）。"""
     cfg = load_config(config_path)
-    tl = llm_text_settings()
-    if not tl.get("api_key"):
+    primary, *backups = model_endpoints("llm", cfg, override=model)
+    if not primary.api_key:
         raise ValueError("未配置 LLM_API_KEY：请在 .env 中设置 LLM_BASE_URL 与 LLM_API_KEY")
 
     lcfg = dict(cfg.get("lecture_content") or {})
     rcfg = dict(cfg.get("refine") or {})
-    text_model = resolve_llm_model(cfg, override=model)
+    text_model = primary.model
     web_search = bool(lcfg.get("web_search", False))
     temp = float(lcfg.get("temperature", 0.4))
     timeout = float(
@@ -626,12 +662,12 @@ def run_lecture_content_from_xlsx(
     )
 
     default_headers: dict[str, str] | None = None
-    burl = (tl.get("base_url") or "") or ""
+    burl = primary.base_url or ""
     if web_search and "dashscope" in burl.lower():
         default_headers = {"X-DashScope-Enable-Internet-Search": "enable"}
 
-    fallback_llms = _fallback_clients(web_search)
-    route_state_x = RouteState()
+    fallback_llms = _fallback_clients(web_search, backups)
+    route_state_x = RouteState(policy=primary.policy)
 
     src = in_xlsx.resolve()
     if not src.is_file():
@@ -694,11 +730,7 @@ def run_lecture_content_from_xlsx(
                 if qt:
                     rec2["题目类型"] = qt
                 items.append(rec2)
-            c = OpenAICompatClient(
-                api_key=str(tl.get("api_key")),
-                base_url=tl.get("base_url") or None,
-                default_headers=default_headers,
-            )
+            c = OpenAICompatClient.for_endpoint(primary, default_headers=default_headers)
             up = lecture_content_user_payload_by_row(
                 batch_id=f"{Path(src).name} #{bix}/{n_batches}",
                 items=items,
