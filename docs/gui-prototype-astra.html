@@ -1,0 +1,927 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>护理题库 · 图片处理工作台</title>
+  <style>
+    :root {
+      --ink: #1b2033;
+      --text: #333b53;
+      --quiet: #69738d;
+      --faint: #828ba1;
+      --accent: #4a50df;
+      --line: #e6e8f0;
+      --side: clamp(21px, 2.36vw, 36px);
+      --vertical: clamp(20px, 3.4vh, 34px);
+      --top-height: clamp(396px, 52vh, 480px);
+      --number: "Aptos", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+      --mono: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body, h1, h2, p, ol, figure { margin: 0; }
+    body {
+      min-height: 100vh;
+      min-height: 100svh;
+      display: grid;
+      align-items: center;
+      padding: clamp(24px, 4.6vh, 56px) clamp(28px, 5vw, 88px);
+      background-color: #131822;
+      background-image: radial-gradient(1100px 620px at 50% -12%, #232c3b 0%, #131822 68%);
+      color: var(--ink);
+      font: 15px/1.55 "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+    button { appearance: none; font: inherit; color: inherit; cursor: default; }
+    ol { list-style: none; padding: 0; }
+    svg { display: block; }
+    .definitions { position: absolute; width: 0; height: 0; overflow: hidden; }
+    .icon { flex: none; width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .frame {
+      width: 100%; max-width: 1280px; min-width: 0; margin-inline: auto;
+      background: #fff; border: 1px solid #e1e4ef; border-radius: 23px; overflow: hidden;
+      box-shadow: 0 60px 130px -48px #000000a8, 0 22px 48px -28px #00000080, 0 0 0 1px #ffffff0f;
+      isolation: isolate;
+    }
+    .workflow {
+      display: grid; grid-template-columns: 32.5fr 34fr 33.5fr;
+      grid-template-areas: "input batches run";
+    }
+    .pane {
+      min-width: 0; min-height: var(--top-height); display: flex; flex-direction: column;
+      padding: var(--vertical) var(--side);
+    }
+    .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    h1, h2 { font-size: 19px; line-height: 28px; font-weight: 650; display: flex; align-items: center; gap: 10px; letter-spacing: -.02em; }
+    h1 .icon, h2 .icon { width: 21px; height: 21px; color: #59617a; }
+    .button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+      height: 42px; padding: 0 12px; font-size: 14px; font-weight: 550; white-space: nowrap;
+      border: 1px solid #d7dce8; border-radius: 10px; background: #fff;
+      color: var(--text); box-shadow: 0 2px 3px #1b305007;
+    }
+    .button .icon { width: 18px; height: 18px; }
+
+    /* 图片输入 */
+    .input { grid-area: input; }
+    .library { flex: 1; display: flex; flex-direction: column; margin: clamp(17px, 2.7vh, 26px) 0 21px; }
+    .papers {
+      flex: 1; position: relative; min-height: 152px; isolation: isolate;
+      overflow: hidden; border-radius: 14px;
+      background-color: #eef0ff;
+      background-image: radial-gradient(circle, #afb4e555 .85px, transparent 1px), linear-gradient(125deg,#f1f3ff,#e9ecff);
+      background-size: 13px 13px, 100% 100%;
+      background-position: center;
+    }
+    .illustration { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .details { min-width: 0; margin-top: clamp(14px, 2.25vh, 23px); }
+    .book { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; }
+    .book strong { font-size: 21px; font-weight: 660; letter-spacing: -.025em; }
+    .image-count { color: var(--quiet); font-size: 13px; }
+    .location { margin-top: 4px; font-size: 13px; line-height: 19px; color: var(--quiet); overflow-wrap: anywhere; }
+    .input-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .input-actions .button { min-width: 0; padding-inline: 6px; }
+    .button.wechat { color: #4047c6; background: #eff1ff; border-color: #dce0ff; }
+    .button.wechat .icon { width: 20px; height: 20px; }
+    .book strong { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    button:not(:disabled):not([aria-disabled=true]) { cursor: pointer; }
+    button:focus-visible, summary:focus-visible { outline: 3px solid #a0a7ff; outline-offset: 3px; }
+    .input-actions .button:hover, .split-dialog .button:not(:disabled):hover { border-color: #a6adfa; color: #363dba; background: #f5f6ff; }
+    .picker-error { color: #9b5517; font-size: 13px; margin-top: 10px; }
+    [hidden] { display: none !important; }
+
+    /* 每个文件夹对应一批 */
+    .batches { grid-area: batches; border-inline: 1px solid var(--line); }
+    .toggle { display: flex; gap: 9px; align-items: center; color: var(--quiet); white-space: nowrap; font-size: 12px; }
+    .toggle i {
+      display: block; width: 34px; height: 20px; padding: 3px; background: var(--accent);
+      border-radius: 20px; box-shadow: inset 0 1px 2px #141b791a;
+    }
+    .toggle i::after { content: ""; display: block; margin-left: auto; width: 14px; height: 14px; background: white; border-radius: 50%; box-shadow: 0 1px 3px #0e114b33; }
+    .queue {
+      display: grid; gap: 4px; grid-template-rows: repeat(7, 1fr); flex: 1;
+      margin: clamp(14px, 2vh, 22px) -12px -9px;
+    }
+    .queue li {
+      display: grid; align-items: center; grid-template-columns: 25px minmax(0,1fr) auto 18px;
+      column-gap: clamp(8px, .94vw, 14px); padding: 7px 13px; border-radius: 10px;
+    }
+    .index { font: 13px var(--mono); color: var(--faint); }
+    .chapter { font-size: 15px; font-weight: 500; line-height: 1.4; }
+    .pages { font-size: 13px; color: var(--quiet); white-space: nowrap; }
+    .state { display: grid; place-items: center; width: 18px; height: 18px; }
+    .complete .state { color: #188466; background: #ddf4ed; border-radius: 50%; }
+    .complete .icon { stroke-width: 2.6; width: 14px; height: 14px; }
+    .queue .active { background: #eef0ff; }
+    .active .chapter { color: #383fc1; font-weight: 650; }
+    .active .index, .active .pages, .active .state { color: var(--accent); }
+    .active .state { display: flex; align-items: center; justify-content: center; gap: 2px; }
+    .active .state i { width: 3px; height: 7px; background: currentColor; border-radius: 4px; }
+    .active .state i:nth-child(2) { height: 15px; }
+    .active .state i:nth-child(3) { height: 10px; }
+    .pending .state::before { content: ""; width: 12px; height: 12px; border: 1.5px solid #cbd1de; border-radius: 50%; }
+
+    /* 处理进度和控制按钮 */
+    .run { grid-area: run; }
+    .progress { flex: 1; display: flex; flex-direction: column; }
+    .running { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 550; color: var(--accent); }
+    .running::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #565bec; box-shadow: 0 0 0 4px #eff0ff; }
+    .reading { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: clamp(10px, 1.65vh, 19px); padding-block: 12px 19px; }
+    .dial { position: relative; width: min(100%, clamp(197px, 26.5vh, 250px)); aspect-ratio: 1; display: grid; place-items: center; }
+    .dial-art { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .dial-face { position: relative; text-align: center; }
+    .value {
+      margin-top: -3px; padding-left: .06em; font-family: var(--number); font-weight: 620; font-size: clamp(60px, 7.6vh, 75px);
+      letter-spacing: -.065em; line-height: 1.04; color: #181e34;
+    }
+    .value small { font-weight: 530; margin-left: .1em; font-size: .45em; letter-spacing: -.045em; }
+    .batch-position { margin-top: 7px; color: var(--quiet); font-size: 13px; }
+    .batch-position b { color: #3c4560; font-weight: 600; }
+    .current-step { font-size: 14px; display: flex; align-items: center; gap: 12px; }
+    .current-step strong { font-weight: 600; }
+    .current-step span { color: var(--quiet); display: flex; align-items: center; gap: 4px; }
+    .current-step span::before { content: ""; width: 1px; height: 13px; background: #d6dae6; margin-right: 8px; }
+    .current-step b { font-weight: 600; color: var(--accent); }
+    .controls { display: grid; grid-template-columns: 1fr 1.22fr 1fr; gap: 9px; }
+    .controls .icon { width: 16px; height: 16px; }
+    .controls .button { gap: 7px; }
+    .button:disabled { color: #97a0b3; border-color: #eff1f6; background: #f5f6fa; box-shadow: none; }
+    .button.pause { color: white; background: var(--accent); border-color: #484dd7; box-shadow: inset 0 1px #ffffff29, 0 3px 6px #3336981a; }
+
+    /* 处理日志 */
+    .journal { border-top: 1px solid var(--line); padding: clamp(19px, 2.85vh, 30px) var(--side) clamp(15px, 2.2vh, 22px); }
+    .events { margin-top: clamp(11px, 1.65vh, 18px); }
+    .events li {
+      display: grid; align-items: center; grid-template-columns: 90px 14px 88px minmax(0, 1fr) auto;
+      column-gap: 15px; min-height: clamp(36px, 4.65vh, 43px); font-size: 14px;
+    }
+    .events time { font: 13px var(--mono); letter-spacing: .015em; color: var(--quiet); }
+    .point { width: 100%; height: 100%; position: relative; display: grid; place-items: center; }
+    .point::before { content: ""; position: absolute; top: 0; bottom: 0; width: 1px; background: #e0e4ef; }
+    .events li:first-child .point::before { top: 50%; }
+    .events li:last-child .point::before { bottom: 50%; }
+    .point::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #bfc6d7; box-shadow: 0 0 0 3px #fff; position: relative; }
+    .events .phase { color: var(--quiet); font-size: 13px; font-weight: 540; }
+    .event { color: var(--text); line-height: 1.55; padding-block: 6px; overflow-wrap: anywhere; }
+    .context { display: inline-flex; align-items: center; gap: 11px; font-size: 13px; color: var(--quiet); }
+    .context b { font: 12px var(--mono); color: var(--faint); }
+    .latest .point::after { background: var(--accent); box-shadow: 0 0 0 4px #ecedff; width: 7px; height: 7px; }
+    .latest .phase { color: var(--accent); font-weight: 650; }
+    .latest .event { font-weight: 550; color: var(--ink); }
+    .prepared .queue { grid-template-rows: none; grid-auto-rows: 46px; align-content: start; overflow-y: auto; max-height: calc(var(--top-height) - 84px); }
+    .prepared .chapter { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+    .prepared .dial-art > path, .prepared .dial-art > circle:last-child { display: none; }
+    .prepared .running { color: var(--quiet); }
+    .prepared .running::before { background: #949db5; box-shadow: 0 0 0 4px #f1f3f8; }
+    .prepared .controls .button:first-child { background: var(--accent); color: white; border-color: var(--accent); }
+    .prepared .controls .button:not(:first-child) { color: #97a0b3; border-color: #eff1f6; background: #f5f6fa; box-shadow: none; }
+
+    /* 微信分章 */
+    body:has(dialog[open]) { overflow: hidden; }
+    .split-dialog {
+      width: min(846px, calc(100% - 44px)); max-width: none; max-height: calc(100dvh - 48px);
+      padding: 0; border: 1px solid var(--line); border-radius: 22px; background: white;
+      color: var(--ink); box-shadow: 0 24px 96px #151c4444, 0 4px 18px #151c4412;
+      --pad: 28px;
+    }
+    .split-dialog[open] { display: flex; flex-direction: column; }
+    .split-dialog::backdrop { background: #171f423f; backdrop-filter: blur(4px); }
+    .split-head, .split-foot, .selection, .field-title, .destination, .local-note, .split-head h2 { display: flex; align-items: center; }
+    .split-head { padding: 23px var(--pad) 0; justify-content: space-between; }
+    .split-head h2 { font-size: 21px; gap: 11px; }
+    .split-head h2 .icon { background: #eef0ff; color: var(--accent); height: 39px; width: 39px; padding: 7px; border-radius: 12px; }
+    .bare { border: none; background: none; padding: 0; color: var(--accent); font-size: 13px; font-weight: 540; white-space: nowrap; }
+    .bare:hover { color: #282fbd; }
+    .dismiss { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--quiet); margin-right: -6px; }
+    .dismiss .icon { width: 21px; height: 21px; }
+    .dismiss:hover { background: #f2f4fa; }
+    .split-body { overflow: auto; padding: 20px var(--pad) 24px; }
+    .selection { gap: 11px; font-size: 14px; background: #f5f6fb; border-radius: 11px; padding: 13px 16px; }
+    .selection .icon { width: 20px; height: 20px; color: #586381; }
+    .selection strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .selection span { flex: none; color: var(--quiet); font-size: 13px; }
+    .selection button { margin-left: auto; }
+    .split-guide { margin: 18px 0; font-size: 14px; color: #58617a; line-height: 1.7; }
+    .split-fields { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 20px; }
+    .field-title { justify-content: space-between; gap: 8px; min-height: 25px; margin-bottom: 10px; font-size: 15px; font-weight: 610; }
+    .field-title small { color: var(--quiet); font-size: 12px; font-weight: 450; }
+    .paste { display: inline-flex; align-items: center; gap: 5px; }
+    .paste .icon { width: 15px; height: 15px; }
+    .chat-text, .tree {
+      width: 100%; height: clamp(216px, 34vh, 326px); border-radius: 12px;
+      border: 1px solid #dce0eb; font-size: 13px; color: var(--text);
+    }
+    .chat-text { display: block; font-family: inherit; line-height: 1.78; resize: none; padding: 14px 15px; outline: 0; }
+    .chat-text:focus { border-color: #8189f2; box-shadow: 0 0 0 3px #515ae311; }
+    .chat-text::placeholder { color: #858da2; }
+    .tree { background: #fafbff; overflow: auto; padding: 6px 14px; }
+    .tree:has(.empty) { display: grid; place-items: center; }
+    .empty { text-align: center; color: var(--quiet); padding: 10px 0; line-height: 1.8; }
+    .empty .icon { display: block; width: 68px; height: 52px; margin: 0 auto 12px; color: #7880de; }
+    .tree details + details { border-top: 1px solid var(--line); }
+    .destination { gap: 9px; list-style: none; padding: 15px 0; cursor: pointer; }
+    .destination::-webkit-details-marker { display: none; }
+    .destination::after { content: ''; width: 6px; height: 6px; border: solid #7b849d; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg); margin: 0 3px; }
+    details[open] .destination::after { transform: translateY(2px) rotate(225deg); }
+    .destination .icon { height: 21px; width: 21px; color: #5964e6; fill: #e3e7ff; }
+    .destination strong { font-size: 15px; color: var(--ink); }
+    .destination span { color: var(--quiet); white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .destination b { margin-left: auto; font-size: 13px; color: var(--accent); font-weight: 600; white-space: nowrap; }
+    .tree ul { padding: 0 0 12px; list-style: none; font-size: 12px; color: var(--quiet); }
+    .tree li { margin: 0 0 0 10px; padding: 4px 0 4px 18px; border-left: 1px solid #d9deef; overflow-wrap: anywhere; position: relative; }
+    .tree li::before { content: ''; position: absolute; left: 0; top: 12px; width: 10px; border-top: 1px solid #d9deef; }
+    .tree .missing, .destination .missing, .split-notice { color: #935615; }
+    .split-notice { margin-top: 13px; font-size: 13px; }
+    .split-foot { padding: 18px var(--pad); border-top: 1px solid var(--line); gap: 10px; }
+    .local-note { gap: 7px; font-size: 12px; margin-right: auto; color: var(--quiet); }
+    .local-note .icon { height: 16px; width: 16px; }
+    .split-foot .button { min-width: 82px; height: 40px; }
+    .split-foot .confirm { padding-inline: 20px; }
+    .split-foot .confirm:not(:disabled) { background: var(--accent); color: white; border-color: var(--accent); }
+    .split-foot .confirm:not(:disabled):hover { background: #373dcd; color: white; }
+
+    /* 顶部入口 */
+    .appbar {
+      display: flex; align-items: stretch; gap: 10px; height: 46px;
+      padding-left: var(--side); padding-right: 0;
+    }
+    .appbar > .app-title { align-self: center; }
+    .app-title { font-size: 13px; color: var(--quiet); }
+    .app-title b { color: var(--ink); font-weight: 620; }
+    .app-title span { margin-left: 8px; color: var(--faint); }
+    .icon-button {
+      display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px;
+      border: 1px solid transparent; background: transparent; color: #5d6780;
+    }
+    .icon-button .icon { width: 19px; height: 19px; }
+    .icon-button:hover { background: #f2f4fa; border-color: #e3e7f2; color: var(--accent); }
+    .titlebar-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+    .window-controls { display: flex; align-self: stretch; margin-left: 4px; }
+    .window-btn { width: 46px; display: grid; place-items: center; border: 0; background: transparent; color: #5a6478; }
+    .window-btn svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.05; stroke-linecap: round; }
+    .window-btn:hover { background: #00000012; }
+    .window-btn.close:hover { background: #c42b1c; color: #fff; }
+    .window-btn .glyph-restore { display: none; }
+    .maximized .window-btn .glyph-max { display: none; }
+    .maximized .window-btn .glyph-restore { display: block; }
+    .frame.maximized {
+      max-width: none; width: 100%; border-radius: 0; height: 100svh;
+      display: flex; flex-direction: column;
+    }
+    .frame.maximized .workflow { flex: 1; }
+    .frame.maximized .journal { flex: none; }
+    body:has(.frame.maximized) { padding: 0; }
+    .frame.minimized .workflow, .frame.minimized .journal { display: none; }
+    @media (max-height: 820px) {
+      body { padding-block: 16px; }
+    }
+    @media (max-width: 680px) {
+      .app-title span { display: none; }
+      .window-btn { width: 38px; }
+    }
+
+    /* 模型配置 */
+    .settings-dialog { width: min(920px, calc(100% - 44px)); }
+    .settings-body { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 20px var(--pad) 24px; overflow: auto; }
+    .model-group { min-width: 0; display: flex; flex-direction: column; }
+    .group-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .group-head h3 { font-size: 15px; font-weight: 640; display: flex; align-items: baseline; gap: 7px; }
+    .group-head small { color: var(--quiet); font-size: 12px; font-weight: 450; }
+    .add {
+      display: inline-flex; align-items: center; gap: 5px; padding: 6px 11px; border-radius: 8px;
+      background: #eef0ff; color: #3f46cd; font-size: 13px; font-weight: 540; white-space: nowrap;
+    }
+    .add .icon { width: 15px; height: 15px; }
+    .add:hover { background: #e4e7ff; }
+    .config-list { display: flex; flex-direction: column; gap: 10px; max-height: 46vh; overflow: auto; padding-right: 2px; }
+    .config { border: 1px solid #e2e6f2; border-radius: 13px; background: #fbfcff; padding: 12px; }
+    .config.off { background: #f6f7fb; border-color: #e9ecf4; }
+    .config-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .rank { flex: none; font: 12px var(--mono); color: #3f46cd; background: #eef0ff; border-radius: 6px; padding: 1px 6px; }
+    .config.off .rank { color: #929ab0; background: #eceef4; }
+    .config-name {
+      flex: 1; min-width: 0; height: 30px; border: 1px solid transparent; background: transparent;
+      border-radius: 7px; padding: 0 6px; font-size: 14px; font-weight: 620; color: var(--ink);
+    }
+    .config-name:hover { border-color: #e2e6f2; }
+    .config.off .config-name { color: #7d8599; }
+    .config-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+    .mini-switch { width: 32px; height: 19px; border-radius: 20px; background: #cfd5e4; padding: 2.5px; display: block; }
+    .mini-switch::after { content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px #1b2b5b33; }
+    .config:not(.off) .mini-switch { background: var(--accent); }
+    .config:not(.off) .mini-switch::after { margin-left: auto; }
+    .remove { display: grid; place-items: center; width: 27px; height: 27px; border-radius: 7px; color: #8b93a8; }
+    .remove .icon { width: 16px; height: 16px; }
+    .remove:hover { background: #fdeceb; color: #c0392b; }
+    .field { display: grid; gap: 4px; font-size: 12px; color: var(--quiet); }
+    .field > span { min-height: 15px; }
+    .field input {
+      width: 100%; height: 33px; border: 1px solid #dfe3ee; border-radius: 8px;
+      padding: 0 10px; font-size: 13px; background: #fff; color: var(--text); outline: 0;
+    }
+    .field input:focus { border-color: #8189f2; box-shadow: 0 0 0 3px #515ae311; }
+    .config.off .field input { background: #f1f3f9; color: #8b93a8; }
+    .field + .field { margin-top: 8px; }
+    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+    .two .field + .field { margin-top: 0; }
+    .empty-group { border: 1px dashed #dbe0ec; border-radius: 12px; padding: 22px 14px; text-align: center; color: var(--quiet); font-size: 13px; line-height: 1.7; }
+    .settings-note { color: var(--quiet); font-size: 12px; margin-right: auto; display: flex; align-items: center; gap: 7px; }
+    .settings-note .icon { width: 16px; height: 16px; }
+
+    @media (max-width: 1100px) {
+      :root { --side: 21px; }
+      body { padding-inline: 24px; }
+      .workflow { grid-template-columns: 31fr 35fr 34fr; }
+      .queue { margin-inline: -8px; }
+      .queue li { grid-template-columns: 21px minmax(0,1fr) auto 18px; column-gap: 8px; padding-inline: 9px; }
+      .controls { gap: 6px; }
+      .controls .button { padding-inline: 6px; gap: 5px; }
+      .input-actions { gap: 6px; }
+      .input-actions .button { font-size: 13px; gap: 5px; }
+      .toggle { gap: 6px; }
+      .events li { grid-template-columns: 75px 14px 70px minmax(0,1fr) auto; column-gap: 12px; }
+    }
+    @media (max-width: 900px) {
+      :root { --vertical: 22px; --side: 25px; --top-height: 391px; }
+      body { padding: 22px; }
+      .workflow { grid-template-columns: 1fr 1fr; grid-template-areas: "input input" "batches run"; }
+      .input { display: grid; grid-template-columns: 147px minmax(0,1fr) auto; gap: 7px 22px; align-items: center; min-height: 0; border-bottom: 1px solid var(--line); }
+      .input .section-head { grid-area: 1 / 2; align-self: end; }
+      .input h1 { font-size: 14px; color: var(--quiet); line-height: 1.4; font-weight: 550; }
+      .input h1 svg { display: none; }
+      .library { display: contents; }
+      .papers { grid-area: 1 / 1 / 3 / 2; min-height: 103px; }
+      .details { grid-area: 2 / 2; align-self: start; margin: 0; }
+      .book { justify-content: start; gap: 2px 13px; }
+      .book strong { font-size: 19px; }
+      .input-actions { grid-area: 1 / 3 / 3 / 4; grid-template-columns: 135px; gap: 8px; }
+      .picker-error { grid-column: 1 / -1; }
+      .batches { border-left: 0; }
+      .dial { width: 205px; }
+      .value { font-size: 59px; }
+      .events li { column-gap: 10px; }
+      .context { font-size: 12px; gap: 8px; }
+    }
+    @media (max-width: 680px) {
+      :root { --vertical: 19px; --side: 18px; --top-height: auto; }
+      body { padding: 14px; display: block; }
+      .frame { border-radius: 18px; }
+      .workflow { grid-template-columns: minmax(0, 1fr); grid-template-areas: "input" "run" "batches"; }
+      .input { grid-template-columns: 95px minmax(0,1fr); gap: 4px 14px; }
+      .input h1 { font-size: 12px; }
+      .papers { min-height: 82px; }
+      .illustration { width: 121%; left: -10%; }
+      .input-actions { grid-area: 3 / 1 / 4 / -1; grid-template-columns: 1fr 1fr; margin-top: 11px; }
+      .input-actions .button { height: 38px; }
+      .prepared .queue { max-height: 310px; grid-auto-rows: 40px; }
+      .prepared .events li { grid-template-columns: 13px auto 1fr; }
+      .split-dialog { width: calc(100% - 22px); max-height: calc(100dvh - 22px); --pad: 16px; border-radius: 17px; }
+      .split-head { padding-top: 14px; }
+      .split-head h2 { font-size: 18px; }
+      .split-head h2 .icon { height: 33px; width: 33px; }
+      .split-body { padding-block: 14px; }
+      .split-guide { margin-block: 12px; font-size: 13px; }
+      .selection { gap: 7px; padding: 10px; font-size: 13px; }
+      .selection span, .selection button { font-size: 12px; }
+      .split-fields { grid-template-columns: minmax(0, 1fr); gap: 13px; }
+      .chat-text { height: 22dvh; min-height: 120px; }
+      .tree { height: auto; max-height: 190px; }
+      .empty .icon { display: none; }
+      .split-foot { padding-block: 12px; justify-content: end; flex-wrap: wrap; }
+      .local-note { width: 100%; font-size: 11px; }
+      .settings-dialog { width: calc(100% - 22px); }
+      .settings-body { grid-template-columns: minmax(0, 1fr); gap: 18px; padding-block: 14px; }
+      .config-list { max-height: none; }
+      .two { grid-template-columns: minmax(0, 1fr); }
+      .two .field + .field { margin-top: 8px; }
+      .book strong { font-size: 17px; }
+      .location, .image-count { font-size: 12px; }
+      .location { margin-top: 3px; }
+      h2 { font-size: 17px; gap: 8px; }
+      h2 .icon { width: 19px; height: 19px; }
+      .reading { flex-direction: row; gap: clamp(12px, 6vw, 32px); justify-content: center; padding-block: 15px 18px; }
+      .dial { flex: none; width: min(48%, 164px); }
+      .value { font-size: clamp(35px, 10.7vw, 47px); }
+      .batch-position { font-size: 11px; margin-top: 3px; }
+      .current-step { flex-direction: column; align-items: start; gap: 5px; font-size: 13px; }
+      .current-step strong { font-size: 16px; }
+      .current-step span::before { display: none; }
+      .controls .button { height: 40px; }
+      .batches { border: 0; border-top: 1px solid var(--line); }
+      .queue { margin-top: 10px; gap: 1px; }
+      .queue li { min-height: 39px; column-gap: 12px; }
+      .chapter, .event { font-size: 14px; }
+      .events { margin-top: 15px; }
+      .events li { grid-template-columns: 13px auto 1fr; grid-template-rows: auto auto; grid-template-areas: "point time phase" "point message message"; align-items: baseline; column-gap: 10px; }
+      .point { grid-area: point; align-self: stretch; place-items: start center; }
+      .point::after { margin-top: 7px; }
+      .events li:first-child .point::before { top: 10px; }
+      .events li:last-child .point::before { height: 10px; }
+      .events time { grid-area: time; font-size: 12px; }
+      .events .phase { grid-area: phase; }
+      .event { grid-area: message; padding-block: 3px 14px; }
+      .events li:last-child .event { padding-bottom: 2px; }
+      .context { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <svg class="definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <symbol id="image" viewBox="0 0 24 24"><rect x="3" y="3.4" width="18" height="17.2" rx="3.5"/><circle cx="8.3" cy="8.6" r="1.45"/><path d="m3.5 17.5 4.1-3.8a1.8 1.8 0 0 1 2.4 0l1.2 1.1 4.2-4.1a1.9 1.9 0 0 1 2.6 0l3 3"/></symbol>
+      <symbol id="layers" viewBox="0 0 24 24"><path d="M2.5 7.2 12 2.5l9.5 4.7-9.5 4.7zM2.5 12l9.5 4.7 9.5-4.7M2.5 16.8l9.5 4.7 9.5-4.7"/></symbol>
+      <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h4.1l3.2-9 5.2 18 3.1-9H22"/></symbol>
+      <symbol id="directory" viewBox="0 0 24 24"><path d="M3 18.5V6a2 2 0 0 1 2-2h4.2l2.1 2.5H18A2 2 0 0 1 20 8.6v1.6M3 18.5l2-7a1.9 1.9 0 0 1 1.8-1.3h13.7a1.3 1.3 0 0 1 1.3 1.7l-1.9 6.5A2.2 2.2 0 0 1 17.8 20H4.5A1.5 1.5 0 0 1 3 18.5Z"/></symbol>
+      <symbol id="journal" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="m6.5 9 3 3-3 3M12.5 15h4.7"/></symbol>
+      <symbol id="done" viewBox="0 0 24 24"><path d="m5.5 12.5 4.2 4.2 8.8-9.1"/></symbol>
+      <symbol id="go" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6.4 4.8a1 1 0 0 1 1.5-.85l12 7.2a1 1 0 0 1 0 1.7l-12 7.2a1 1 0 0 1-1.5-.85Z"/></symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4.3" d="M7.7 5.4v13.2m8.6-13.2v13.2"/></symbol>
+      <symbol id="stop" viewBox="0 0 24 24"><rect x="5.2" y="5.2" width="13.6" height="13.6" rx="2" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="wechat" viewBox="0 0 24 24"><path d="M9.35 3.85c-3.55 0-6.45 2.35-6.45 5.25 0 1.68.96 3.18 2.46 4.16l-.62 1.86 2.17-1.08c.78.22 1.6.34 2.44.34.24 0 .47-.01.7-.04a5.35 5.35 0 0 1-.22-1.49c0-3.09 2.98-5.6 6.66-5.6.24 0 .48.01.71.04-.53-1.98-2.78-3.44-5.47-3.44Z"/><path d="M21.1 12.85c0-2.5-2.5-4.52-5.6-4.52-3.09 0-5.6 2.02-5.6 4.52s2.51 4.52 5.6 4.52c.72 0 1.41-.11 2.04-.3l1.9.93-.54-1.62c1.35-.85 2.2-2.1 2.2-3.53Z"/></symbol>
+      <symbol id="fileup" viewBox="0 0 24 24"><path d="M7 3.8h7.4L20 9.5v10.7H7z"/><path d="M14.4 3.8v5.7H20M13.5 17v-5.4m-2.1 2.1 2.1-2.1 2.1 2.1"/></symbol>
+      <symbol id="clipboard" viewBox="0 0 24 24"><rect x="4" y="4.6" width="16" height="16.4" rx="3"/><path d="M9 4.6V3.7h6v.9M8.2 11h7.6M8.2 15.2h5"/></symbol>
+      <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7.1V18a1.9 1.9 0 0 0 1.9 1.9h14.2A1.9 1.9 0 0 0 21 18V9.1a1.9 1.9 0 0 0-1.9-1.9h-6.4L10 4.7H4.9A1.9 1.9 0 0 0 3 6.6z"/></symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11m0-11-11 11"/></symbol>
+      <symbol id="gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.3 14.2a7.9 7.9 0 0 0 0-4.4l1.9-1.5-2-3.4-2.2.9a7.7 7.7 0 0 0-3.8-2.2L12.8 1.5H11.2l-.4 2.1a7.7 7.7 0 0 0-3.8 2.2l-2.2-.9-2 3.4 1.9 1.5a7.9 7.9 0 0 0 0 4.4l-1.9 1.5 2 3.4 2.2-.9a7.7 7.7 0 0 0 3.8 2.2l.4 2.1h1.6l.4-2.1a7.7 7.7 0 0 0 3.8-2.2l2.2.9 2-3.4z"/></symbol>
+      <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5.5v13M5.5 12h13"/></symbol>
+      <symbol id="trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.8h5V7m-8 0 .9 12.3a1.9 1.9 0 0 0 1.9 1.7h5.4a1.9 1.9 0 0 0 1.9-1.7L18.5 7"/></symbol>
+      <symbol id="lock" viewBox="0 0 24 24"><rect x="4.8" y="10.4" width="14.4" height="10.1" rx="2.6"/><path d="M8.2 10.4V8a3.8 3.8 0 0 1 7.6 0v2.4"/></symbol>
+      <symbol id="tree" viewBox="0 0 96 64"><path fill="#eef0ff" stroke="#c9cdf3" stroke-width="2" d="M14 10h23l7 8h38v34H14z"/><path fill="#fff" stroke="#c9cdf3" stroke-width="2" d="M22 20h21l6 7h30v23H22z"/><path stroke="#c9cdf3" stroke-width="2" d="M62 14h15M18 26h6M18 33h6"/></symbol>
+    </defs>
+  </svg>
+
+  <main class="frame" aria-label="护理题库图片处理">
+    <header class="appbar">
+      <p class="app-title"><b>护理题库</b><span>教师讲解 · 图片转讲义</span></p>
+      <div class="titlebar-actions">
+        <button class="icon-button" type="button" id="settings-open" aria-label="模型配置" aria-haspopup="dialog" title="模型配置"><svg class="icon" aria-hidden="true"><use href="#gear"/></svg></button>
+        <div class="window-controls">
+          <button class="window-btn" type="button" data-win="min" aria-label="最小化" title="最小化"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 6h9"/></svg></button>
+          <button class="window-btn" type="button" data-win="max" aria-label="最大化" title="最大化"><svg class="glyph-max" viewBox="0 0 12 12" aria-hidden="true"><rect x="1.9" y="1.9" width="8.2" height="8.2" rx="1.2"/></svg><svg class="glyph-restore" viewBox="0 0 12 12" aria-hidden="true"><rect x="1.6" y="3.4" width="7" height="7" rx="1"/><path d="M3.4 3.4V1.6h7v7h-1.8"/></svg></button>
+          <button class="window-btn close" type="button" data-win="close" aria-label="关闭" title="关闭"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m2 2 8 8m0-8-8 8"/></svg></button>
+        </div>
+      </div>
+    </header>
+    <div class="workflow">
+      <section class="pane input" aria-labelledby="input-title">
+        <header class="section-head"><h1 id="input-title"><svg class="icon" aria-hidden="true"><use href="#image"/></svg>图片输入</h1></header>
+        <figure class="library">
+          <div class="papers">
+            <svg class="illustration" viewBox="0 0 340 214" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="paper" x1="0" y1="0" x2=".85" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#fcfcff"/></linearGradient>
+                <linearGradient id="lung-tone" x1="0" y1=".1" x2="1" y2=".6"><stop stop-color="#b7c5f7"/><stop offset="1" stop-color="#e7edff"/></linearGradient>
+                <linearGradient id="clip-metal" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#2939ab"/><stop offset=".48" stop-color="#7886ff"/><stop offset="1" stop-color="#3d51ce"/></linearGradient>
+                <filter id="paper-shadow" x="-40%" y="-30%" width="200%" height="190%" color-interpolation-filters="sRGB">
+                  <feDropShadow dx="1.5" dy="6" stdDeviation="5" flood-color="#1c2b69" flood-opacity=".15"/>
+                  <feDropShadow dx=".5" dy="1.4" stdDeviation="1.2" flood-color="#222d58" flood-opacity=".12"/>
+                </filter>
+                <pattern id="plot-grid" width="4.5" height="4.5" patternUnits="userSpaceOnUse"><path d="M0 4.5V0h4.5" stroke="#d7deef" stroke-width=".7" fill="none"/></pattern>
+                <pattern id="stipple" width="3" height="3" patternUnits="userSpaceOnUse"><circle cx=".75" cy=".75" r=".45" fill="#6275b2" opacity=".35"/></pattern>
+                <g id="typeset" stroke="currentColor" stroke-width="1.7">
+                  <path d="M0 0h91m-91 5h100M0 10h94M0 15h67"/>
+                </g>
+                <g id="leaf"><rect x="0" y="0" width="126" height="157" rx="3.2" fill="url(#paper)" stroke="#d9dff2" stroke-width=".9"/></g>
+                <path id="lobe" d="M-8-29C-12-29-19-23-23-18c-7 9-11 22-12 34-1 10 .9 15 6 14 7-1.4 14-6.1 21-7.8 5-1.3 5-5.8 4.7-10C-4.8 4-6.1 1-5-8c.6-5 .7-10-.2-16C-5.7-27-6.4-29-8-29Z"/>
+                <g id="bronchi" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M0-10C-4-4-12-4-16 1S-18 13-22 19" stroke-width="3.1"/>
+                  <path d="M-11-2C-12-6-11-12-13-17M-17 3l-7-3-4-4M-18 8l5 4 2 4M-19 12l-7 3-2 5" stroke-width="2.1"/>
+                  <path d="m-13-16 2-5m-2 5-3-4m4 12-5-1-4-4m4 4-4 .5m-4 7v-6m2 8-6 1m13 4 5-1 2-3m-4 11 2-3m-11 9-1 5m-4-10-3-3m1 0v-4m7-3-5 3-3 1" stroke-width="1.2"/>
+                </g>
+                <g id="lung-half">
+                  <use href="#lobe" fill="url(#lung-tone)" stroke="#6575b6" stroke-width=".8"/>
+                  <use href="#lobe" fill="url(#stipple)"/>
+                  <path d="M-33 6C-25 8-19 5-14 3S-7 1-5-2M-33 19c6-1 12-2 15-5" fill="none" stroke="#899adb" stroke-width=".75"/>
+                  <use href="#bronchi" color="#5f70b2"/>
+                  <use href="#bronchi" color="#fff" stroke-dasharray=".6 1.7" opacity=".61"/>
+                </g>
+              </defs>
+              <!-- 三张教材图片 -->
+              <g transform="translate(43 33) rotate(-13 62 75)" filter="url(#paper-shadow)">
+                <use href="#leaf"/>
+                <rect x="11" y="12" width="38" height="3.5" rx="1" fill="#667292"/>
+                <use href="#typeset" color="#ccd2df" x="11" y="26"/>
+                <rect x="11" y="51" width="104" height="37" fill="url(#plot-grid)" stroke="#d4d9e8"/>
+                <path d="M11 70h7q3-6 5 0h4l3 4 3-19 3 26 3-11h5q4-9 8 0h11l3 3 2-16 4 24 2-11h27" fill="none" stroke="#667dd4" stroke-width="1.45" stroke-linejoin="round"/>
+                <use href="#typeset" color="#c4ccdf" x="11" y="99"/>
+                <use href="#typeset" color="#d0d5e5" x="11" y="124"/>
+              </g>
+              <g transform="translate(173 31) rotate(13 60 85)" filter="url(#paper-shadow)">
+                <use href="#leaf"/>
+                <rect x="12" y="11" width="100" height="2" fill="#8296d6"/>
+                <use href="#typeset" color="#c0c9dd" x="13" y="22"/>
+                <g stroke="#afbadd" stroke-width=".7">
+                  <rect x="12" y="48" width="102" height="49" fill="#f6f8ff"/>
+                  <path d="M12 48h102v10H12Z" fill="#d6e0ff"/>
+                  <path d="M12 68h102M12 78h102M12 88h102M50 48v49m33-49v49"/>
+                </g>
+                <path d="M89 63h19M89 73h14M89 83h18M89 93h11" stroke="#bac5dd" stroke-width="1.7"/>
+                <use href="#typeset" x="13" y="110" color="#c9d0e4"/>
+                <path d="M13 136h95" stroke="#d9deed" stroke-width="1.7"/>
+              </g>
+              <g transform="translate(101 17) rotate(-3 68 90)" filter="url(#paper-shadow)">
+                <rect x="0" y="0" width="139" height="179" rx="3.5" fill="url(#paper)" stroke="#d7ddef" stroke-width=".9"/>
+                <g font-family="Microsoft YaHei UI,PingFang SC,sans-serif">
+                  <text x="13" y="17" font-size="6.2" letter-spacing=".6" fill="#5367b1">内科护理学</text>
+                  <path d="M13 22h112" stroke="#bfc9e5" stroke-width=".8"/>
+                  <text x="13" y="36" font-size="9.1" font-weight="700" fill="#303e62">呼吸系统疾病</text>
+                  <text x="125" y="169" font-size="5.6" text-anchor="end" fill="#7181a8">018</text>
+                </g>
+                <g transform="translate(69 82) scale(1.02)">
+                  <use href="#lung-half"/><use href="#lung-half" transform="scale(-1 1)"/>
+                  <path d="M-2.4-35h4.8v23.5L6-6 3.8-4 0-7l-3.8 3L-6-6l3.6-5.5Z" stroke="#5067ad" stroke-width=".85" fill="#afbeed"/>
+                  <path d="M-2.2-32.5h4.4m-4.4 3h4.4m-4.4 3h4.4m-4.4 3h4.4m-4.4 3h4.4m-4.4 3h4.4m-4.4 3h4.4" stroke="#6376b7" stroke-width=".9"/>
+                  <path d="M-21-12h-15l-4-4h-11M16-17h16l4-5h14M24 10h13l4 4h10" stroke="#7282b3" stroke-width=".65" fill="none"/>
+                  <path d="M-51-19h10M39-25h11M42 11h9" stroke="#a8b4ce" stroke-width="1.6"/>
+                </g>
+                <path d="M13 122h111M13 127h106m-106 5h112m-112 5h93" stroke="#bcc4d7" stroke-width="1.8"/>
+                <path d="M14 147h64" stroke="#c8d4fe" stroke-width="5.4"/>
+                <path d="M13 147h110M13 152h103M13 157h70" stroke="#b3bcd1" stroke-width="1.7"/>
+                <path d="M111 2v18a4.7 4.7 0 0 0 9.4 0V-1a3.4 3.4 0 0 0-6.8 0v18a1.95 1.95 0 0 0 3.9 0V4" transform="rotate(8 116 10)" fill="none" stroke="url(#clip-metal)" stroke-width="2.4" stroke-linecap="round"/>
+              </g>
+            </svg>
+          </div>
+          <figcaption class="details">
+            <div class="book"><strong>内科护理学</strong><span class="image-count">64 张图片</span></div>
+            <p class="location">D:\护理题库\内科护理学</p>
+          </figcaption>
+        </figure>
+        <div class="input-actions">
+          <button class="button wechat" type="button" id="split-open" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#wechat"/></svg>微信分章</button>
+          <button class="button choose" type="button" aria-disabled="true"><svg class="icon" aria-hidden="true"><use href="#directory"/></svg>选择文件夹</button>
+        </div>
+        <p class="picker-error" id="picker-error" role="alert" hidden>原型中没有真实的文件夹选择器：这里用示例目录演示「已保存的微信图片 → 粘贴聊天记录 → 自动分章」的完整流程。</p>
+      </section>
+
+      <section class="pane batches" aria-labelledby="batches-title">
+        <header class="section-head">
+          <h2 id="batches-title"><svg class="icon" aria-hidden="true"><use href="#layers"/></svg>分批处理</h2>
+          <span class="toggle" role="switch" aria-checked="true" aria-disabled="true">按文件夹<i aria-hidden="true"></i></span>
+        </header>
+        <ol class="queue">
+          <li class="complete"><span class="index">01</span><span class="chapter">呼吸系统疾病</span><span class="pages">10 张</span><span class="state" role="img" aria-label="已完成"><svg class="icon" aria-hidden="true"><use href="#done"/></svg></span></li>
+          <li class="complete"><span class="index">02</span><span class="chapter">循环系统疾病</span><span class="pages">12 张</span><span class="state" role="img" aria-label="已完成"><svg class="icon" aria-hidden="true"><use href="#done"/></svg></span></li>
+          <li class="complete"><span class="index">03</span><span class="chapter">消化系统疾病</span><span class="pages">8 张</span><span class="state" role="img" aria-label="已完成"><svg class="icon" aria-hidden="true"><use href="#done"/></svg></span></li>
+          <li class="complete"><span class="index">04</span><span class="chapter">泌尿系统疾病</span><span class="pages">6 张</span><span class="state" role="img" aria-label="已完成"><svg class="icon" aria-hidden="true"><use href="#done"/></svg></span></li>
+          <li class="active" aria-current="step"><span class="index">05</span><span class="chapter">血液系统疾病</span><span class="pages">9 张</span><span class="state" role="img" aria-label="处理中"><i></i><i></i><i></i></span></li>
+          <li class="pending"><span class="index">06</span><span class="chapter">内分泌系统疾病</span><span class="pages">11 张</span><span class="state" role="img" aria-label="待处理"></span></li>
+          <li class="pending"><span class="index">07</span><span class="chapter">神经系统疾病</span><span class="pages">8 张</span><span class="state" role="img" aria-label="待处理"></span></li>
+        </ol>
+      </section>
+
+      <div class="pane run">
+        <section class="progress" aria-labelledby="run-title">
+          <header class="section-head">
+            <h2 id="run-title"><svg class="icon" aria-hidden="true"><use href="#activity"/></svg>处理进度</h2>
+            <span class="running" id="run-status">运行中</span>
+          </header>
+          <div class="reading">
+            <div class="dial" id="dial" role="progressbar" aria-label="总进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="68" aria-valuetext="总进度 68%，当前为第 5 批，共 7 批">
+              <svg class="dial-art" viewBox="0 0 240 240" aria-hidden="true">
+                <defs>
+                  <linearGradient id="indigo" x1=".3" x2=".75" y1="0" y2="1"><stop stop-color="#4549d9"/><stop offset=".52" stop-color="#505ff0"/><stop offset="1" stop-color="#8d83f8"/></linearGradient>
+                  <g id="set5" stroke-linecap="round" stroke-width="1.25">
+                    <path d="M120 4v8" stroke="#969fba"/>
+                    <path id="fine" d="M120 5v4.2" stroke="#c3c9dc" transform="rotate(3.6 120 120)"/>
+                    <use href="#fine" transform="rotate(3.6 120 120)"/><use href="#fine" transform="rotate(7.2 120 120)"/><use href="#fine" transform="rotate(10.8 120 120)"/>
+                  </g>
+                  <g id="set10"><use href="#set5"/><use href="#set5" transform="rotate(18 120 120)"/></g>
+                  <g id="set50"><use href="#set10"/><use href="#set10" transform="rotate(36 120 120)"/><use href="#set10" transform="rotate(72 120 120)"/><use href="#set10" transform="rotate(108 120 120)"/><use href="#set10" transform="rotate(144 120 120)"/></g>
+                </defs>
+                <use href="#set50"/><use href="#set50" transform="rotate(180 120 120)"/>
+                <circle cx="120" cy="120" r="91" fill="none" stroke="#eceef7" stroke-width="15"/>
+                <path d="M120 29A91 91 0 1 1 37.66 158.75" fill="none" stroke="url(#indigo)" stroke-width="15" stroke-linecap="round"/>
+                <circle cx="37.66" cy="158.75" r="3.25" fill="white"/>
+              </svg>
+              <div class="dial-face"><p class="value" id="progress-value">68<small>%</small></p><p class="batch-position" id="batch-position">第 <b>5</b> / 7 批</p></div>
+            </div>
+            <p class="current-step" id="current-step"><strong>生成讲义</strong><span><b>9</b> / 15 题</span></p>
+          </div>
+        </section>
+        <section class="controls" aria-label="控制按钮">
+          <button class="button" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#go"/></svg>开始</button>
+          <button class="button pause" type="button" aria-disabled="true"><svg class="icon" aria-hidden="true"><use href="#pause"/></svg>暂停</button>
+          <button class="button" type="button" aria-disabled="true"><svg class="icon" aria-hidden="true"><use href="#stop"/></svg>结束</button>
+        </section>
+      </div>
+    </div>
+
+    <section class="journal" aria-labelledby="journal-title">
+      <header class="section-head"><h2 id="journal-title"><svg class="icon" aria-hidden="true"><use href="#journal"/></svg>处理日志</h2></header>
+      <ol class="events" id="events">
+        <li><time>14:26:03</time><i class="point" aria-hidden="true"></i><span class="phase">生成讲义</span><p class="event">第 4 批讲义已保存，共 11 道题。</p><span class="context"><b>04</b>泌尿系统疾病</span></li>
+        <li><time>14:26:06</time><i class="point" aria-hidden="true"></i><span class="phase">分批处理</span><p class="event">开始处理第 5 批，已读取 9 张图片。</p><span class="context"><b>05</b>血液系统疾病</span></li>
+        <li><time>14:26:42</time><i class="point" aria-hidden="true"></i><span class="phase">图片识别</span><p class="event">9 张图片识别完成，已按页码拼接。</p><span class="context"><b>05</b>血液系统疾病</span></li>
+        <li><time>14:27:02</time><i class="point" aria-hidden="true"></i><span class="phase">题目拆分</span><p class="event">已合并 2 道跨页题目，共提取 15 道题。</p><span class="context"><b>05</b>血液系统疾病</span></li>
+        <li class="latest"><time>14:27:35</time><i class="point" aria-hidden="true"></i><span class="phase">生成讲义</span><p class="event">已完成 9 道题的讲解，还剩 6 道。</p><span class="context"><b>05</b>血液系统疾病</span></li>
+      </ol>
+    </section>
+  </main>
+
+  <dialog class="split-dialog" id="split-dialog" aria-labelledby="split-title">
+    <header class="split-head"><h2 id="split-title"><svg class="icon" aria-hidden="true"><use href="#wechat"/></svg>微信分章</h2><button class="dismiss" type="button" id="split-close" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></header>
+    <form class="split-body" method="dialog">
+      <p class="selection"><svg class="icon" aria-hidden="true"><use href="#folder"/></svg><strong id="split-folder">尚未选择图片文件夹</strong><span id="split-files"></span><button class="bare" type="button" id="split-choose">选择</button></p>
+      <p class="split-guide">选择微信里保存图片的文件夹，再粘贴对应聊天记录。每段图片后面跟着的章节消息（如「内科8」）决定这批图片进入哪个批次。</p>
+      <div class="split-fields">
+        <div class="field">
+          <div class="field-title"><label for="split-chat">聊天记录</label><button class="bare paste" type="button" id="split-paste"><svg class="icon" aria-hidden="true"><use href="#clipboard"/></svg>从剪贴板读取</button></div>
+          <textarea class="chat-text" id="split-chat" spellcheck="false" placeholder="在微信中框选消息后右键复制，粘贴到这里……"></textarea>
+        </div>
+        <div class="field">
+          <div class="field-title"><span id="split-preview-title">分章预览</span><small id="split-preview-note">等待粘贴</small></div>
+          <div class="tree" id="split-preview" aria-live="polite">
+            <p class="empty"><svg class="icon" aria-hidden="true"><use href="#tree"/></svg>粘贴聊天记录后，这里会列出<br>每批图片及其对应的章节文件夹。</p>
+          </div>
+        </div>
+      </div>
+      <p class="split-notice" id="split-notice" hidden></p>
+    </form>
+    <footer class="split-foot">
+      <span class="local-note"><svg class="icon" aria-hidden="true"><use href="#lock"/></svg>聊天记录仅在本机解析，不上传。</span>
+      <button class="button" type="button" id="split-cancel">取消</button>
+      <button class="button confirm" type="button" id="split-confirm" disabled>确认分章</button>
+    </footer>
+  </dialog>
+
+  <dialog class="split-dialog settings-dialog" id="settings-dialog" aria-labelledby="settings-title">
+    <header class="split-head">
+      <h2 id="settings-title"><svg class="icon" aria-hidden="true"><use href="#gear"/></svg>模型配置</h2>
+      <button class="dismiss" type="button" id="settings-close" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+    </header>
+    <div class="settings-body">
+      <section class="model-group" data-kind="llm" aria-labelledby="llm-title">
+        <div class="group-head"><h3 id="llm-title">文本模型 <small>LLM</small></h3><button class="add" type="button"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>添加</button></div>
+        <div class="config-list" id="llm-list"></div>
+      </section>
+      <section class="model-group" data-kind="vlm" aria-labelledby="vlm-title">
+        <div class="group-head"><h3 id="vlm-title">多模态模型 <small>VLM</small></h3><button class="add" type="button"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>添加</button></div>
+        <div class="config-list" id="vlm-list"></div>
+      </section>
+    </div>
+    <footer class="split-foot">
+      <span class="settings-note"><svg class="icon" aria-hidden="true"><use href="#lock"/></svg>启用多条时按编号顺序作为主用与备用。</span>
+      <button class="button" type="button" id="settings-cancel">取消</button>
+      <button class="button confirm" type="button" id="settings-save">保存</button>
+    </footer>
+  </dialog>
+
+  <script>
+    (() => {
+      'use strict';
+      const IMG_TAG = '[图片]';
+      const MARKER_RE = /^(?=.*\d).{1,12}$/;
+      const TIME_RE = /^(?:\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*\d{1,2}:\d{2}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\s+\d{1,2}:\d{2})/;
+      const EXAMPLE = { name: '内科护理学', path: 'D:\\护理题库\\内科护理学', files: 64 };
+      const SAMPLE = [
+        '神童小敏敏', '2026年12月13日 18:16', '[图片] 微信图片_20261213181651_1967.dat', '',
+        '神童小敏敏', '2026年12月13日 18:16', '[图片] 微信图片_20261213181652_1968.dat', '',
+        '神童小敏敏', '2026年12月13日 18:16', '内科8', '',
+        '神童小敏敏', '2026年12月13日 18:18', '[图片] 微信图片_20261213181801_1971.dat', '',
+        '神童小敏敏', '2026年12月13日 18:18', '[图片] 微信图片_20261213181802_1972.dat', '',
+        '神童小敏敏', '2026年12月13日 18:18', '[图片] 微信图片_20261213181803_1973.dat', '',
+        '神童小敏敏', '2026年12月13日 18:18', '内科9', '',
+        '神童小敏敏', '2026年12月13日 18:19', '好的'
+      ].join('\n');
+
+      const byId = (id) => document.getElementById(id);
+      const frame = document.querySelector('.frame');
+      const queue = document.querySelector('.queue');
+      const dialog = byId('split-dialog');
+      const chat = byId('split-chat');
+      const preview = byId('split-preview');
+      const previewNote = byId('split-preview-note');
+      const folderText = byId('split-folder');
+      const filesText = byId('split-files');
+      const confirmBtn = byId('split-confirm');
+      const pickerError = byId('picker-error');
+      const sourceName = document.querySelector('.book strong');
+      const sourcePath = document.querySelector('.location');
+      const sourceCount = document.querySelector('.image-count');
+      const batchTitle = byId('batches-title');
+      const runStatus = byId('run-status');
+      const dial = byId('dial');
+      const progressValue = byId('progress-value');
+      const batchPosition = byId('batch-position');
+      const currentStep = byId('current-step');
+      const events = byId('events');
+      const controls = Array.from(document.querySelectorAll('.controls .button'));
+      let groups = [];
+      let folderChosen = false;
+
+      const esc = (value) => String(value).replace(/[&<>"']/g, (char) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[char]));
+
+      /* 章节文字原样作为文件夹名：内科8 就是 内科8，只替换文件系统不允许的字符 */
+      const folderOf = (chapter) => (chapter || '').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').trim() || '未命名';
+
+      function blocks(text) {
+        return text.replace(/\r\n?/g, '\n').split(/\n[ \t]*\n/)
+          .map((block) => block.split('\n').map((line) => line.trim()).filter(Boolean))
+          .filter((lines) => lines.length);
+      }
+
+      function classify(lines) {
+        const body = lines.length >= 2 && TIME_RE.test(lines[1]) ? lines.slice(2) : lines;
+        const content = body.join('\n').trim();
+        if (!content) return null;
+        if (content.startsWith(IMG_TAG)) return { kind: 'image', name: content.slice(IMG_TAG.length).trim() };
+        if (content.startsWith('[')) return { kind: 'media' };
+        return { kind: MARKER_RE.test(content) ? 'chapter' : 'text', name: content };
+      }
+
+      function buildPlan(text) {
+        const plan = { groups: [], images: 0, chapters: 0 };
+        let pending = [];
+        for (const lines of blocks(text)) {
+          const item = classify(lines);
+          if (!item) continue;
+          if (item.kind === 'image') {
+            plan.images += 1;
+            pending.push(item.name || '（未命名图片）');
+            continue;
+          }
+          if (item.kind !== 'chapter') continue;
+          plan.chapters += 1;
+          if (!pending.length) continue;
+          plan.groups.push({ chapter: item.name, folder: folderOf(item.name), images: pending });
+          pending = [];
+        }
+        if (pending.length) plan.groups.push({ chapter: '', folder: '未归类', images: pending });
+        return plan;
+      }
+
+      function renderPreview(plan) {
+        if (!plan.images) {
+          preview.innerHTML = '<p class="empty">' + (plan.chapters
+            ? '只看到章节消息、没有 [图片]：请确认复制的是「消息」，而不是图片文件本身。'
+            : '把聊天记录粘贴进来，这里会逐章列出分好的图片。') + '</p>';
+          previewNote.textContent = plan.chapters ? '缺少图片' : '等待粘贴';
+          confirmBtn.disabled = true;
+          return;
+        }
+        preview.innerHTML = plan.groups.map((group) => '<details>' +
+          '<summary class="destination"><svg class="icon" aria-hidden="true"><use href="#folder"/></svg>' +
+          '<strong>' + esc(group.folder) + '</strong>' +
+          (group.chapter && group.chapter !== group.folder ? '<span>' + esc(group.chapter) + '</span>' : '') +
+          (group.chapter ? '' : '<span>末尾没有章节消息</span>') +
+          '<b>' + group.images.length + ' 张</b></summary>' +
+          '<ul>' + group.images.map((name) => '<li>' + esc(name) + '</li>').join('') + '</ul>' +
+          '</details>').join('');
+        const first = preview.querySelector('details');
+        if (first) first.open = true;
+        previewNote.textContent = plan.groups.length + ' 章 · ' + plan.images + ' 张';
+        confirmBtn.disabled = false;
+      }
+
+      function syncPlan() {
+        const plan = buildPlan(chat.value);
+        groups = plan.groups;
+        renderPreview(plan);
+      }
+
+      function applySplit() {
+        if (!groups.length) return;
+        const total = groups.reduce((sum, group) => sum + group.images.length, 0);
+        frame.classList.add('prepared');
+        sourceName.textContent = EXAMPLE.name;
+        sourcePath.textContent = EXAMPLE.path;
+        sourceCount.textContent = total + ' 张图片';
+        queue.innerHTML = groups.map((group, index) =>
+          '<li class="pending"><span class="index">' + String(index + 1).padStart(2, '0') + '</span>' +
+          '<span class="chapter">' + esc(group.chapter || '未归类') + '</span>' +
+          '<span class="pages">' + group.images.length + ' 张</span>' +
+          '<span class="state" role="img" aria-label="等待处理"></span></li>').join('');
+        batchTitle.textContent = '分批处理 · 已分 ' + groups.length + ' 章';
+        runStatus.textContent = '未开始';
+        dial.setAttribute('aria-valuenow', '0');
+        dial.setAttribute('aria-valuetext', '尚未开始');
+        progressValue.innerHTML = '0<small>%</small>';
+        batchPosition.innerHTML = '第 <b>0</b> / ' + groups.length + ' 批';
+        currentStep.innerHTML = '<strong>待开始</strong><span>0 题</span>';
+        controls[0].disabled = false;
+        controls[1].setAttribute('aria-disabled', 'true');
+        controls[2].setAttribute('aria-disabled', 'true');
+        events.innerHTML = '<li class="latest"><time>' + new Date().toTimeString().slice(0, 8) + '</time>' +
+          '<i class="point" aria-hidden="true"></i><span class="phase">分章</span>' +
+          '<p class="event">已按章节消息分出 ' + groups.length + ' 批、共 ' + total + ' 张图片，等待开始。</p>' +
+          '<span class="context"><b>' + String(groups.length).padStart(2, '0') + '</b>等待开始</span></li>';
+        dialog.close();
+      }
+
+      byId('split-open').addEventListener('click', () => { dialog.showModal(); chat.focus(); });
+      byId('split-choose').addEventListener('click', () => {
+        if (folderChosen) return;
+        folderChosen = true;
+        folderText.textContent = EXAMPLE.path;
+        filesText.textContent = EXAMPLE.files + ' 张图片';
+      });
+      byId('split-close').addEventListener('click', () => dialog.close());
+      byId('split-cancel').addEventListener('click', () => dialog.close());
+      byId('split-paste').addEventListener('click', () => { chat.value = SAMPLE; syncPlan(); });
+      byId('split-confirm').addEventListener('click', applySplit);
+      chat.addEventListener('input', syncPlan);
+      dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+      document.querySelector('.choose').addEventListener('click', () => {
+        pickerError.hidden = false;
+        pickerError.scrollIntoView({ block: 'nearest' });
+      });
+
+      /* ── 模型配置 ───────────────────────────────────────── */
+      const modelState = {
+        llm: [
+          { name: '主力网关', base: 'https://api.deepseek.com/v1', key: 'sk-a1b2c3d4e5f6', model: 'deepseek-v4', on: true },
+          { name: '备用网关', base: 'https://backup.example.com/v1', key: 'sk-z9y8x7w6v5u4', model: 'deepseek-v4-flash', on: false }
+        ],
+        vlm: [
+          { name: '多模态主力', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', key: 'sk-q1w2e3r4t5y6', model: 'qwen-vl-max', on: true }
+        ]
+      };
+      const settingsDialog = byId('settings-dialog');
+      const settingsBody = settingsDialog.querySelector('.settings-body');
+
+      function renderModels(kind) {
+        const list = byId(kind + '-list');
+        const items = modelState[kind];
+        if (!items.length) {
+          list.innerHTML = '<p class="empty-group">还没有配置。<br>点「添加」新建一条，填 Base URL 与 API Key。</p>';
+          return;
+        }
+        let rank = 0;
+        list.innerHTML = items.map((item, index) => {
+          const mark = item.on ? String(++rank) : '·';
+          return '<article class="config' + (item.on ? '' : ' off') + '" data-index="' + index + '">' +
+            '<div class="config-head"><span class="rank">' + mark + '</span>' +
+            '<input class="config-name" data-field="name" value="' + esc(item.name) + '" aria-label="配置名称">' +
+            '<div class="config-actions">' +
+            '<button class="mini-switch" type="button" data-act="toggle" role="switch" aria-checked="' + item.on + '" aria-label="' + (item.on ? '禁用' : '启用') + '"></button>' +
+            '<button class="remove" type="button" data-act="remove" aria-label="删除配置"><svg class="icon" aria-hidden="true"><use href="#trash"/></svg></button>' +
+            '</div></div>' +
+            '<label class="field"><span>Base URL</span><input data-field="base" value="' + esc(item.base) + '" inputmode="url" placeholder="https://api.example.com/v1"></label>' +
+            '<div class="two"><label class="field"><span>API Key</span><input data-field="key" type="password" value="' + esc(item.key) + '" placeholder="sk-…" autocomplete="off"></label>' +
+            '<label class="field"><span>模型</span><input data-field="model" value="' + esc(item.model) + '" placeholder="deepseek-v4"></label></div>' +
+            '</article>';
+        }).join('');
+      }
+
+      function groupOf(node) { return node.closest('[data-kind]').dataset.kind; }
+
+      settingsBody.addEventListener('input', (event) => {
+        const input = event.target.closest('[data-field]');
+        if (!input) return;
+        const card = input.closest('.config');
+        modelState[groupOf(card)][Number(card.dataset.index)][input.dataset.field] = input.value;
+      });
+
+      settingsBody.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-act]');
+        if (!button) return;
+        const card = button.closest('.config');
+        const kind = groupOf(card);
+        const index = Number(card.dataset.index);
+        if (button.dataset.act === 'toggle') modelState[kind][index].on = !modelState[kind][index].on;
+        else modelState[kind].splice(index, 1);
+        renderModels(kind);
+      });
+
+      settingsDialog.querySelectorAll('.add').forEach((button) => {
+        button.addEventListener('click', () => {
+          const kind = groupOf(button);
+          modelState[kind].push({ name: '新配置', base: '', key: '', model: '', on: true });
+          renderModels(kind);
+          const last = byId(kind + '-list').lastElementChild;
+          const nameInput = last && last.querySelector('[data-field="name"]');
+          if (nameInput) { nameInput.focus(); nameInput.select(); }
+        });
+      });
+
+      byId('settings-open').addEventListener('click', () => { renderModels('llm'); renderModels('vlm'); settingsDialog.showModal(); });
+      byId('settings-close').addEventListener('click', () => settingsDialog.close());
+      byId('settings-cancel').addEventListener('click', () => settingsDialog.close());
+      byId('settings-save').addEventListener('click', () => settingsDialog.close());
+      settingsDialog.addEventListener('click', (event) => { if (event.target === settingsDialog) settingsDialog.close(); });
+
+      renderModels('llm');
+      renderModels('vlm');
+
+      /* Windows 窗口控件 */
+      const windowEl = document.querySelector('.frame');
+      document.querySelectorAll('.window-btn').forEach((button) => {
+        button.addEventListener('click', () => {
+          const action = button.dataset.win;
+          if (action === 'min') {
+            windowEl.classList.toggle('minimized');
+          } else if (action === 'max') {
+            const on = windowEl.classList.toggle('maximized');
+            button.setAttribute('aria-label', on ? '还原' : '最大化');
+            button.setAttribute('title', on ? '还原' : '最大化');
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
