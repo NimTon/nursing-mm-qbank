@@ -93,7 +93,7 @@ def preprocess_image(
     - 0 或负数：不缩小，保留原图尺寸供多模态读图（无损编码仍以 PNG 写盘）。
 
     ``tone_mode``:
-    - ``shaded``（默认）：高斯平滑 + 大核估计照度再 ``divide``，削弱阴影、利于文字识别，但观感偏「糊/平」。
+    - ``shaded``（默认）：以模糊副本估计照度，原始灰度除以照度以保留文字边缘。
     - ``raw``：只做缩放与可选纠偏，输出彩色图，更接近原图清晰度（逆光/阴影重时识别可能变差）。
     """
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -130,21 +130,26 @@ def preprocess_image(
     # max_long_edge <= 0：不缩小，按原图分辨率给 VLM（更大显存/更慢，PNG 仍无损写盘）
     if max_long_edge > 0 and long > max_long_edge:
         scale = max_long_edge / float(long)
-        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        img = cv2.resize(img, (max(1,int(w * scale)), max(1,int(h * scale))), interpolation=cv2.INTER_AREA)
 
     on, max_abs, min_abs = _deskew_params(deskew)
     if on and not perspective_applied:
         gray_for_angle = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         ang = _estimate_skew_angle_deg(gray_for_angle, max_abs_deg=max_abs)
         if abs(ang) >= min_abs:
-            img = _rotate_bound_bgr(img, ang)
+            # Hough 返回的是原页倾斜方向。反向旋转后扩展的画布也需符合长边限制。
+            img = _rotate_bound_bgr(img, -ang)
+            h, w = img.shape[:2]
+            if 0 < max_long_edge < max(h, w):
+                scale = max_long_edge / max(h,w)
+                img = cv2.resize(img, (max(1,round(w*scale)),max(1,round(h*scale))), interpolation=cv2.INTER_AREA)
 
     mode = str(tone_mode or "shaded").lower().strip()
     if mode == "raw":
         out = img
     else:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (0, 0), 2)
+        # 仅模糊光照参考图，避免缩小书页后的细小字也一并变糊。
         shade = cv2.GaussianBlur(gray, (0, 0), 35)
         norm = cv2.divide(gray, shade, scale=255)
         out = cv2.cvtColor(norm, cv2.COLOR_GRAY2BGR)
