@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">护理题库 · 书页与对勾</title>
+  <defs>
+    <linearGradient id="forest" x1="0.22" y1="0" x2="0.74" y2="1">
+      <stop stop-color="#366b50"/>
+      <stop offset=".5" stop-color="#194838"/>
+      <stop offset="1" stop-color="#112f29"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0.35" y1="0" x2="0.55" y2="1">
+      <stop stop-color="#e8ffd2" stop-opacity=".32"/>
+      <stop offset=".56" stop-color="#c9f7a6" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#0c241b" stop-opacity=".28"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0.13" y1="0" x2=".82" y2="1">
+      <stop stop-color="#fffff9"/>
+      <stop offset=".73" stop-color="#f6f9ed"/>
+      <stop offset="1" stop-color="#dcebd3"/>
+    </linearGradient>
+    <linearGradient id="lime" x1=".9" y1="0" x2=".22" y2="1">
+      <stop stop-color="#e7ffad"/>
+      <stop offset=".57" stop-color="#c4ef88"/>
+      <stop offset="1" stop-color="#91d374"/>
+    </linearGradient>
+    <linearGradient id="binding" x1="0" y1=".2" x2="1" y2=".5">
+      <stop stop-color="#83b68a"/>
+      <stop offset=".48" stop-color="#699e77"/>
+      <stop offset=".52" stop-color="#589461"/>
+      <stop offset="1" stop-color="#73b66e"/>
+    </linearGradient>
+    <path id="tile" d="M150 8H362Q504 8 504 150V362Q504 504 362 504H150Q8 504 8 362V150Q8 8 150 8Z"/>
+    <path id="cover" d="M82 168V330Q82 350 103 351C159 354 213 373 256 398C299 373 353 354 409 351Q430 350 430 330V168H437Q452 168 452 183V359Q452 374 437 375C367 376 319 392 273 414Q256 422 239 414C193 392 145 376 75 375Q60 374 60 359V183Q60 168 75 168Z"/>
+    <path id="left" fill-rule="evenodd" d="M98 122Q98 105 116 106C162 108 208 127 245 155V372C202 347 164 337 114 333Q98 332 98 315Z
+      M158 174Q152 174 152 180V205H127Q121 205 121 211V239Q121 245 127 245H152V270Q152 276 158 276H186Q192 276 192 270V245H217Q223 245 223 239V211Q223 205 217 205H192V180Q192 174 186 174Z"/>
+    <path id="right" d="M267 155C304 127 350 108 396 106Q414 105 414 122V135L333 235L309 211A18 18 0 0 0 283.54 236.46L321.54 274.46A18 18 0 0 0 348.26 272.96L414 192V315Q414 332 398 333C348 337 310 347 267 372Z"/>
+  </defs>
+  <use xlink:href="#tile" y="4" fill="#0e2a22"/>
+  <use xlink:href="#tile" fill="url(#forest)"/>
+  <use xlink:href="#tile" fill="none" stroke="url(#rim)" stroke-width="4" transform="translate(2.1 2.1) scale(.992)"/>
+  <g transform="translate(0 6)" fill="#092118" opacity=".36">
+    <use xlink:href="#cover"/>
+    <use xlink:href="#left"/>
+    <use xlink:href="#right"/>
+  </g>
+  <use xlink:href="#cover" fill="url(#binding)"/>
+  <use xlink:href="#left" fill="url(#paper)"/>
+  <use xlink:href="#right" fill="url(#lime)"/>
+</svg>

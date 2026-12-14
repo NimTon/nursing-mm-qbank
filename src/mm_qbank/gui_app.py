@@ -60,6 +60,7 @@ except Exception:  # noqa: BLE001
     sv_ttk = None  # type: ignore[assignment]
 
 from mm_qbank import __version__
+from mm_qbank.app_icon import prepare_app_icon
 from mm_qbank.config import load_config, llm_text_settings, project_root, reload_env, vlm_settings
 from mm_qbank.logging_utils import configure_logging
 from mm_qbank.pipeline.lecture_scan_run import (
@@ -260,7 +261,10 @@ def main() -> None:
     for name in ("httpx", "httpcore", "openai", "urllib3"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
+    icon = prepare_app_icon()
     root = tk.Tk()
+    if icon:
+        root.iconbitmap(default=icon)
     root.title(f"nursing-mm-qbank v{__version__} · 教师讲解")
     root.geometry("1200x780")
     root.minsize(720, 520)

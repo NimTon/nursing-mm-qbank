@@ -22,9 +22,12 @@ dependencies = [
 [project.scripts]
 mm-qbank = "mm_qbank.cli:main"
 mm-qbank-gui = "mm_qbank.gui_app:main"
+mm-qbank-web = "mm_qbank.web_app:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4.0"]
+dev = ["pytest>=7.4.0", "pypdf>=4.0"]
+# 新版 WebView 界面（无边框窗口 + 自绘标题栏），Tkinter 版仍然可用
+web = ["pywebview>=6.2", "httpx>=0.27"]
 # paddleclas 声明 opencv<=4.6，与主项目 opencv>=4.8 在 pip 解析时冲突；实际可用 4.8+，需 --no-deps 安装：
 #   pip install -e ".[pulc]" && pip install "paddleclas>=2.6.0" --no-deps
 pulc = ["paddlepaddle>=3.0.0"]
@@ -38,3 +41,6 @@ where = ["src"]
 
 [tool.setuptools.package-dir]
 "" = "src"
+
+[tool.setuptools.package-data]
+"mm_qbank.webui" = ["*.css", "*.js"]

@@ -24,6 +24,7 @@ from PyInstaller.utils.hooks import collect_submodules
 SPEC_DIR = Path(globals().get("SPECPATH", ".")).resolve()
 PROJ = SPEC_DIR.parent
 SRC = PROJ / "src"
+APP_ICON = PROJ / "assets" / "app.ico"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
@@ -42,7 +43,7 @@ for _pkg in ("paddle", "paddle.inference", "cv2", "docx"):
         hiddenimports.append(_pkg)
 
 # 用户可编辑资源不打进 _internal；build.ps1 复制到 exe 同目录
-_datas: list[tuple[str, str]] = []
+_datas: list[tuple[str, str]] = [(str(APP_ICON), "assets")]
 
 a = Analysis(
     [str(SPEC_DIR / "entry_gui.py")],
@@ -68,6 +69,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="mm-qbank-gui",
+    icon=str(APP_ICON),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -90,4 +92,3 @@ coll = COLLECT(
     upx_exclude=[],
     name="mm-qbank-gui",
 )
-

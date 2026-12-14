@@ -1,0 +1,46 @@
+/* 真实窗口里的界面适配：页面自己充当标题栏，窗口控件由页面绘制。 */
+
+body {
+  background: var(--canvas) !important;
+  background-image: none !important;
+  padding: 0 !important;
+}
+
+.app-shell {
+  width: 100% !important;
+  height: 100svh !important;
+  max-height: none !important;
+  margin: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  outline: 0 !important;
+}
+
+.app-shell .topbar {
+  border-radius: 0 !important;
+  position: relative;
+  padding-right: 0 !important;
+  user-select: none;
+}
+
+.titlebar-actions { position: relative; z-index: 2; }
+
+/* 拖拽条铺在标题栏底层：只有它接住鼠标时窗口才移动 */
+.drag-strip {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  cursor: default;
+}
+
+/* 运行中禁止选中文本，避免拖动界面时选中标签 */
+.app-shell { user-select: none; }
+.journal td, .journal th { user-select: text; }
+.path, .folder-name, .current dd, .chapter { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.current { min-width: 0; }
+.journal td:last-child { overflow-wrap: anywhere; }
+.choose:not(:disabled), .control:not(:disabled) { cursor: pointer; }
+.choose:disabled { opacity: .55; }
+.control:first-child:enabled { background: var(--moss); color: var(--forest-deep); border-color: var(--moss); }
+.control.pause:disabled { background: transparent; }
+.quota-toggle[hidden] { display: none !important; }
