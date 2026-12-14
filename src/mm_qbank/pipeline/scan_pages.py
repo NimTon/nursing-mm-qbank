@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import re
+import os
 import uuid
 from pathlib import Path
+
+
+def image_folders(root: Path):
+    """跳过自动整理的副本和目录链接；用户显式选中的根目录始终可用。"""
+    for base, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted((d for d in dirs if not re.fullmatch(r'微信分章_\d{8}_\d{6}_[a-f0-9]{6}',d)
+                         and not getattr(os.path,'isjunction',lambda _:False)(os.path.join(base,d))),key=str.lower)
+        yield Path(base),files
 
 
 def list_input_images(input_dir: Path, *, recursive: bool = True) -> list[Path]:
     """列出输入目录里的图片。``recursive=False`` 时只看本层，不递归子目录。"""
     exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
     out: list[Path] = []
-    it = input_dir.rglob("*") if recursive else input_dir.iterdir()
+    it = (base / file for base, files in image_folders(input_dir) for file in files) if recursive else input_dir.iterdir()
     for p in sorted(it):
         if p.is_file() and p.suffix.lower() in exts:
             out.append(p)
